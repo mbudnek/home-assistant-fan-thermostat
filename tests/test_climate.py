@@ -38,7 +38,7 @@ from pytest_homeassistant.common import (
 
 from custom_components.fan_thermostat.const import DOMAIN, STARTUP_GRACE_SECONDS
 
-from . import setup_integration
+from . import set_number_value, setup_integration
 
 
 async def _advance_past_startup_window(hass: HomeAssistant) -> None:
@@ -354,6 +354,7 @@ async def test_motion_sensor_turns_fan_off(
 ) -> None:
     """Test that motion sensors turn the fan off after the motion timeout."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
 
     # Set temperature above setpoint
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -385,6 +386,7 @@ async def test_motion_sensor_turns_fan_on(
 ) -> None:
     """Test that motion sensors turn the fan back on when active."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
 
     # Set temperature above setpoint
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -466,6 +468,7 @@ async def test_manual_override_exit_turns_off_fan_when_fan_is_on(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Low temperature: thermostat keeps the fan off
     hass.states.async_set("sensor.bedroom_temp", "70.0", {"device_class": "temperature"})
@@ -512,6 +515,7 @@ async def test_manual_override_exit_changes_fan_speed_when_fan_is_on(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temp 75 -> thermostat wants 50%
     hass.states.async_set("sensor.bedroom_temp", "75.0", {"device_class": "temperature"})
@@ -557,6 +561,7 @@ async def test_manual_override_exit_turns_fan_on_when_fan_is_off(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temp 85 -> thermostat wants 100%
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -823,6 +828,8 @@ async def test_retrigger_time_blocks_fan_restart(
 ) -> None:
     """Test that retrigger time blocks the fan from restarting after the motion timeout."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 300)
 
     # Set temperature above setpoint: fan at 100%
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -870,6 +877,7 @@ async def test_retrigger_time_blocks_fan_restart_without_motion_sensors(
 ) -> None:
     """Test that retrigger time blocks a temperature-driven fan restart (no motion sensors)."""
     await setup_integration(hass, mock_config_entry_no_motion)
+    await set_number_value(hass, "number.office_fan_thermostat_retrigger_time", 60)
 
     # Above the low setpoint: fan runs (75 -> (75-72)/(78-72) = 50%)
     hass.states.async_set("sensor.office_temp", "75.0", {"device_class": "temperature"})
@@ -931,6 +939,7 @@ async def test_external_change_enters_manual_override(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temperature event: thermostat drives the fan itself (self-initiated)
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -1203,6 +1212,7 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
             external_context_ids.append(event.context.id)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
     hass.bus.async_listen(EVENT_STATE_CHANGED, _listener)
 
     # Temperature event: thermostat wants 100%. No fan service handler is
@@ -1465,3 +1475,109 @@ async def test_startup_pass_runs_when_switch_is_disabled(
 
     # The first control pass still ran with the disabled switch in place.
     assert ("set_percentage", "fan.bedroom_fan", 100) in recorded
+
+
+async def test_motion_timeout_change_re_arms_timer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Changing the motion timeout re-arms the stay-on window with the new value."""
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window starts.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Re-configure the timeout to 600s: the armed timer is re-armed with the new value.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 600)
+
+    # Just past the old 300s mark the window is still pending.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # The new 600s window elapses: the fan turns off.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_disabled_motion_timeout_number_keeps_fan_off_after_motion_stops(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A disabled motion timeout number is treated as 0: no stay-on window."""
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "number",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_motion_timeout",
+        suggested_object_id="bedroom_fan_thermostat_motion_timeout",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: with the timeout disabled there is no stay-on window, so
+    # the fans are commanded off immediately.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_runtime_removal_of_motion_timeout_cancels_armed_timer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Removing the motion timeout number at runtime cancels the armed stay-on window."""
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window is armed.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Disable the number at runtime (as the UI would): the armed window is cancelled.
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "number.bedroom_fan_thermostat_motion_timeout",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    await hass.async_block_till_done()
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # The old timer must not fire afterwards either.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None

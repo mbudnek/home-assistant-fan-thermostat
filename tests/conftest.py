@@ -82,9 +82,6 @@ def mock_config_entry() -> MockConfigEntry:
             "fan_controllers": ["fan.bedroom_fan"],
             "motion_sensors": ["binary_sensor.bedroom_motion"],
             "switches": [],
-            "retrigger_time": 300,
-            "motion_timeout": 300,
-            "manual_override_time": 300,
         },
         unique_id="bedroom_fan_thermostat",
     )
@@ -105,9 +102,6 @@ def mock_config_entry_multiple_sensors() -> MockConfigEntry:
             "fan_controllers": ["fan.living_room_fan"],
             "motion_sensors": [],
             "switches": ["switch.living_room_switch"],
-            "retrigger_time": 120,
-            "motion_timeout": 180,
-            "manual_override_time": 600,
         },
         unique_id="living_room_fan_thermostat",
     )
@@ -125,9 +119,6 @@ def mock_config_entry_no_motion() -> MockConfigEntry:
             "fan_controllers": ["fan.office_fan"],
             "motion_sensors": [],
             "switches": [],
-            "retrigger_time": 60,
-            "motion_timeout": 0,
-            "manual_override_time": 300,
         },
         unique_id="office_fan_thermostat",
     )
@@ -145,9 +136,6 @@ def mock_config_entry_with_switches() -> MockConfigEntry:
             "fan_controllers": [],
             "motion_sensors": [],
             "switches": ["switch.box_fan_switch"],
-            "retrigger_time": 300,
-            "motion_timeout": 300,
-            "manual_override_time": 300,
         },
         unique_id="box_fan_thermostat",
     )
@@ -165,9 +153,6 @@ def mock_config_entry_single_speed() -> MockConfigEntry:
             "fan_controllers": ["fan.single_speed_fan"],
             "motion_sensors": [],
             "switches": [],
-            "retrigger_time": 300,
-            "motion_timeout": 300,
-            "manual_override_time": 300,
         },
         unique_id="single_speed_fan_thermostat",
     )

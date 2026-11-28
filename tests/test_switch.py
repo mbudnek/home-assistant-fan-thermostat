@@ -1,5 +1,8 @@
 """Tests for the Fan Thermostat switch platform."""
 
+from datetime import timedelta
+
+from fan_thermostat.const import DOMAIN
 from homeassistant.components.switch import (
     DOMAIN as SWITCH_DOMAIN,
 )
@@ -10,9 +13,10 @@ from homeassistant.components.switch import (
 from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
-from . import setup_integration
+from . import set_number_value, setup_integration
 
 
 async def test_switch_entity_exists(
@@ -182,13 +186,14 @@ async def test_switch_restore_no_expiry_restores_indefinitely(
     from homeassistant.util import dt as dt_util
     from pytest_homeassistant.common import async_fire_time_changed, mock_restore_cache
 
+    # The default manual_override_time (0) disables auto-expiry, so a restored
+    # override stays on without a timer.
     mock_config_entry_no_expiry = MockConfigEntry(
         domain=mock_config_entry.domain,
         title="No Expiry",
         data={
             **mock_config_entry.data,
             "name": "No Expiry",
-            "manual_override_time": 0,
         },
         unique_id="no_expiry",
     )
@@ -260,8 +265,9 @@ async def test_switch_restore_uses_persisted_end_time(
     from custom_components.fan_thermostat.const import DOMAIN
 
     controller = hass.data[DOMAIN][mock_config_entry.entry_id]
-    assert controller.switch is not None
-    extra = controller.switch.extra_restore_state_data
+    switch = controller.switch_handle()
+    assert switch is not None
+    extra = switch.extra_restore_state_data
     assert extra is not None
     assert extra.as_dict()["override_end"] == end.isoformat()
 
@@ -296,6 +302,7 @@ async def test_switch_restore_persisted_end_time_survives_multiple_restarts(
     with freeze_time("2026-06-01 12:00:00+00:00"):
         hass.states.async_set("sensor.bedroom_temp", "74.0", {"device_class": "temperature"})
         await setup_integration(hass, mock_config_entry)
+        await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
         await hass.services.async_call(
             SWITCH_DOMAIN,
@@ -350,3 +357,39 @@ async def test_switch_restore_persisted_end_time_survives_multiple_restarts(
         switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
         assert switch_state is not None
         assert switch_state.state == STATE_OFF
+
+
+async def test_switch_stays_on_when_manual_override_time_number_is_disabled(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A disabled override-time number means no auto-expiry: the override stays on."""
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "number",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_manual_override_time",
+        suggested_object_id="bedroom_fan_thermostat_manual_override_time",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    await setup_integration(hass, mock_config_entry)
+
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: "switch.bedroom_fan_thermostat_manual_override"},
+        blocking=True,
+    )
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+    # No auto-clear is armed (the configured time is 0): the switch stays on.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=86400))
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON

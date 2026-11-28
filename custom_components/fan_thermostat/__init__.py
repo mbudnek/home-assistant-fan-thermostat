@@ -4,13 +4,16 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
-from .controller import FanThermostatController
+from .controller import FanThermostatController, expected_keys
 
 _LOGGER = logging.getLogger(__name__)
 
 type FanThermostatConfigEntry = ConfigEntry[None]
+
+PLATFORMS = ["climate", "number", "select", "switch"]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -21,17 +24,23 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: FanThermostatConfigEntry) -> bool:
     """Set up Fan Thermostat from a config entry."""
     hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = FanThermostatController(entry)
+    controller = FanThermostatController(entry, expected_keys(entry))
+    hass.data[DOMAIN][entry.entry_id] = controller
+    # A disabled entity is never added (no async_added_to_hass), so it cannot
+    # gate the first control pass. Mark the disabled keys ready from the
+    # registry immediately; enabled entities mark themselves ready as they
+    # are added.
+    controller.mark_disabled_entities_ready(er.async_get(hass))
 
     # Forward to climate, number, and switch platforms
-    await hass.config_entries.async_forward_entry_setups(entry, ["climate", "number", "select", "switch"])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FanThermostatConfigEntry) -> bool:
     """Unload a config entry."""
     # Unload platforms
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, ["climate", "number", "select", "switch"])
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
