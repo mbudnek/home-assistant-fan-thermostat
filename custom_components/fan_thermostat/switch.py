@@ -19,21 +19,20 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.core import Context, Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from .const import (
-    DOMAIN,
-    get_device_info,
-)
+from .const import DOMAIN, get_device_info
 from .controller import (
     KEY_MANUAL_OVERRIDE_TIME,
     KEY_SWITCH,
     FanThermostatController,
+    get_controller,
+    number_setting,
     platform_for,
     unique_id_for,
 )
@@ -53,7 +52,7 @@ class _OverrideEndData(ExtraStoredData):
         """Initialize the data with the persisted end time."""
         self._end = end
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self) -> dict[str, str]:
         """Return a dict representation of the extra data."""
         return {"override_end": self._end.isoformat()}
 
@@ -89,15 +88,6 @@ async def async_setup_entry(
     async_add_entities([entity])
 
 
-def _get_controller(hass: HomeAssistant, entry_id: str) -> FanThermostatController | None:
-    """Return the shared controller for a config entry, if registered."""
-    data = hass.data.get(DOMAIN)
-    if not isinstance(data, dict):
-        return None
-    controller = data.get(entry_id)
-    return controller if isinstance(controller, FanThermostatController) else None
-
-
 class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
     """Representation of a Fan Thermostat manual override switch.
 
@@ -127,14 +117,11 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
 
     @property
     def _manual_override_time(self) -> int:
-        """Return the current manual override time from the number entity."""
-        controller = self._get_controller()
-        handle = controller.number_handle(KEY_MANUAL_OVERRIDE_TIME) if controller is not None else None
-        if handle is None:
-            # Disabled/missing number: auto-expiry is off.
-            return 0
-        value = handle.native_value
-        return int(value) if value is not None else 0
+        """Return the current manual override time from the number entity.
+
+        A disabled or missing number means auto-expiry is off.
+        """
+        return number_setting(self.hass, self._config_entry, KEY_MANUAL_OVERRIDE_TIME)
 
     @property
     def is_on(self) -> bool:
@@ -151,7 +138,7 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         try:
             await self._restore_override(controller)
         finally:
@@ -184,7 +171,7 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
             return
 
         @callback
-        def _on_override_time_changed(_event: Any) -> None:
+        def _on_override_time_changed(_event: Event[EventStateChangedData]) -> None:
             # Unload/shutdown teardown fires events too (e.g. the number
             # platform removing the entity); ignore them so the persisted
             # end time survives the unload for the next restart.
@@ -233,7 +220,7 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass."""
         self._cancel_auto_clear()
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.unregister(KEY_SWITCH)
         await super().async_will_remove_from_hass()
@@ -313,11 +300,7 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
 
     def _notify_climate(self) -> None:
         """Push this switch's state to the climate entity."""
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is None or controller.climate is None:
             return
         controller.climate._on_switch_override_changed(self._is_on)
-
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        return _get_controller(self.hass, self._config_entry.entry_id)

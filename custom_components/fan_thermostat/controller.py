@@ -1,12 +1,13 @@
 """Shared runtime state for a Fan Thermostat config entry."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
@@ -79,7 +80,7 @@ class FanThermostatController:
         self.climate: FanThermostatClimate | None = None
         self._expected = set(expected)
         self._ready: set[str] = set()
-        self._entities: dict[str, Any] = {}
+        self._entities: dict[str, NumberEntity | SelectEntity | SwitchEntity] = {}
         self._startup_callbacks: list[Callable[[], None]] = []
         self._gate_open = False
 
@@ -98,7 +99,7 @@ class FanThermostatController:
             if registry_entry is not None and registry_entry.disabled:
                 self.mark_ready(key)
 
-    def register(self, key: str, entity: Any) -> None:
+    def register(self, key: str, entity: NumberEntity | SelectEntity | SwitchEntity) -> None:
         """Register an entity and mark its key ready."""
         self._entities[key] = entity
         self.mark_ready(key)
@@ -128,7 +129,7 @@ class FanThermostatController:
         else:
             self._startup_callbacks.append(callback)
 
-    def entity_handle(self, key: str) -> Any | None:
+    def entity_handle(self, key: str) -> NumberEntity | SelectEntity | SwitchEntity | None:
         """Return the registered entity for a key, if any."""
         return self._entities.get(key)
 
@@ -144,5 +145,57 @@ class FanThermostatController:
 
     def switch_handle(self) -> FanThermostatManualOverride | None:
         """Return the registered manual override switch, if any."""
+        # Imported lazily: importing the switch module here would be circular
+        # (the switch platform registers with the controller).
+        from .switch import FanThermostatManualOverride
+
         entity = self._entities.get(KEY_SWITCH)
-        return entity if isinstance(entity, SwitchEntity) else None
+        return entity if isinstance(entity, FanThermostatManualOverride) else None
+
+
+def get_controller(hass: HomeAssistant, config_entry: ConfigEntry) -> FanThermostatController | None:
+    """Return the shared controller for a config entry, if registered."""
+    data = hass.data.get(DOMAIN)
+    if not isinstance(data, dict):
+        return None
+    controller = data.get(config_entry.entry_id)
+    return controller if isinstance(controller, FanThermostatController) else None
+
+
+def number_setting(hass: HomeAssistant, config_entry: ConfigEntry, key: str, default: int = 0) -> int:
+    """Return the current integer value of a number setting, or the default.
+
+    A disabled or not-yet-ready number entity holds no value, so the default
+    is returned in that case.
+    """
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return default
+    handle = controller.number_handle(key)
+    if handle is None or handle.native_value is None:
+        return default
+    return int(handle.native_value)
+
+
+def temperature_operation(hass: HomeAssistant, config_entry: ConfigEntry, default: str = "max") -> str:
+    """Return the configured temperature aggregation, or the default.
+
+    A disabled or not-yet-ready select holds no option, so the default is
+    returned in that case.
+    """
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return default
+    handle = controller.select_handle()
+    if handle is None or handle.current_option is None:
+        return default
+    return handle.current_option
+
+
+def override_active(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Return True if the manual override switch is currently on."""
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return False
+    handle = controller.switch_handle()
+    return handle is not None and handle.is_on

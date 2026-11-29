@@ -38,8 +38,11 @@ from .controller import (
     KEY_MOTION_TIMEOUT,
     KEY_RETRIGGER_TIME,
     KEY_TEMPERATURE_OPERATION,
-    FanThermostatController,
+    get_controller,
+    number_setting,
+    override_active,
     platform_for,
+    temperature_operation,
     unique_id_for,
 )
 
@@ -113,39 +116,22 @@ class FanThermostatClimate(RestoreClimate):
     @property
     def _temperature_operation(self) -> str:
         """Return the configured temperature aggregation (min/max/avg)."""
-        controller = self._get_controller()
-        handle = controller.select_handle() if controller is not None else None
-        if handle is None or handle.current_option is None:
-            # Missing (disabled or not yet ready) select: default to "max".
-            return "max"
-        return handle.current_option
+        return temperature_operation(self.hass, self._config_entry)
 
     @property
     def _retrigger_time(self) -> int:
         """Return current retrigger time from the number entity."""
-        controller = self._get_controller()
-        handle = controller.number_handle(KEY_RETRIGGER_TIME) if controller is not None else None
-        if handle is None or handle.native_value is None:
-            return 0
-        return int(handle.native_value)
+        return number_setting(self.hass, self._config_entry, KEY_RETRIGGER_TIME)
 
     @property
     def _motion_timeout(self) -> int:
         """Return current motion timeout from the number entity."""
-        controller = self._get_controller()
-        handle = controller.number_handle(KEY_MOTION_TIMEOUT) if controller is not None else None
-        if handle is None or handle.native_value is None:
-            return 0
-        return int(handle.native_value)
+        return number_setting(self.hass, self._config_entry, KEY_MOTION_TIMEOUT)
 
     @property
     def _manual_override_time(self) -> int:
         """Return current manual override time from the number entity."""
-        controller = self._get_controller()
-        handle = controller.number_handle(KEY_MANUAL_OVERRIDE_TIME) if controller is not None else None
-        if handle is None or handle.native_value is None:
-            return 0
-        return int(handle.native_value)
+        return number_setting(self.hass, self._config_entry, KEY_MANUAL_OVERRIDE_TIME)
 
     def __init__(
         self,
@@ -218,9 +204,7 @@ class FanThermostatClimate(RestoreClimate):
 
     def _manual_override_active(self) -> bool:
         """Return True if the override switch is on (the switch owns the state)."""
-        controller = self._get_controller()
-        handle = controller.switch_handle() if controller is not None else None
-        return handle is not None and handle.is_on
+        return override_active(self.hass, self._config_entry)
 
     @property
     def available(self) -> bool:
@@ -253,7 +237,7 @@ class FanThermostatClimate(RestoreClimate):
         return self._target_temp_high
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, int]:
         """Return custom extra state attributes."""
         # Only include percentage when the desired speed is > 0
         desired = self._desired_percentage()
@@ -269,7 +253,7 @@ class FanThermostatClimate(RestoreClimate):
         # so the switch may be added before (or after) this entity. The switch
         # owns the manual override state, so the climate only queries it; on
         # startup the gate is evaluated fresh for every control pass.
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.climate = self
 
@@ -331,7 +315,7 @@ class FanThermostatClimate(RestoreClimate):
         # ready - or has been marked ready as disabled. The first pass must
         # run with the restored switch override in place (otherwise the fans
         # can be commanded on while the override is active).
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.add_startup_callback(self._startup_setup)
         else:
@@ -410,16 +394,6 @@ class FanThermostatClimate(RestoreClimate):
         context = self._new_trigger_context()
         self._control_fans(context)
         self.async_write_ha_state()
-
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        data = self.hass.data.get(DOMAIN)
-        if not isinstance(data, dict):
-            return None
-        controller = data.get(self._config_entry.entry_id)
-        if isinstance(controller, FanThermostatController):
-            return controller
-        return None
 
     @callback
     def _on_state_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -649,7 +623,7 @@ class FanThermostatClimate(RestoreClimate):
         self.async_set_context(context)
         return context
 
-    def _call_service(self, domain: str, service: str, data: dict[str, Any], context: Context) -> None:
+    def _call_service(self, domain: str, service: str, data: dict[str, str | int], context: Context) -> None:
         """Fire-and-forget a service call under a control-pass trigger context.
 
         The state-change event fired by the called entity carries the same
@@ -749,7 +723,7 @@ class FanThermostatClimate(RestoreClimate):
         # the external event, the same convention automations use for their
         # own state row. This is a fresh plain child context - the event is
         # not self-initiated, so it must not carry the marker subclass.
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         switch_handle = controller.switch_handle() if controller is not None else None
         if switch_handle is not None:
             switch_handle.enter(Context(parent_id=context.id) if context is not None else None)
@@ -847,7 +821,7 @@ class FanThermostatClimate(RestoreClimate):
         self._cancel_motion_timer()
         self._cancel_retrigger_timer()
         self._cancel_startup_ignore_timer()
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None and controller.climate is self:
             controller.climate = None
         await super().async_will_remove_from_hass()

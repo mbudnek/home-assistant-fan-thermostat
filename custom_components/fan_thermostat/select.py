@@ -7,8 +7,8 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DOMAIN, get_device_info
-from .controller import KEY_TEMPERATURE_OPERATION, FanThermostatController
+from .const import get_device_info
+from .controller import KEY_TEMPERATURE_OPERATION, get_controller
 
 TEMPERATURE_OPERATION_OPTIONS = ["min", "max", "avg"]
 
@@ -63,7 +63,7 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
             # Register with the shared controller. Even if the restore raised,
             # the key is marked ready so the climate's first control pass
             # never waits on a damaged entity.
-            controller = self._get_controller()
+            controller = get_controller(self.hass, self._config_entry)
             if controller is not None:
                 controller.register(KEY_TEMPERATURE_OPERATION, self)
 
@@ -82,17 +82,7 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass."""
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.unregister(KEY_TEMPERATURE_OPERATION)
         await super().async_will_remove_from_hass()
-
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        data = self.hass.data.get(DOMAIN)
-        if not isinstance(data, dict):
-            return None
-        controller = data.get(self._config_entry.entry_id)
-        if isinstance(controller, FanThermostatController):
-            return controller
-        return None

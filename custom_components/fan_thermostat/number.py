@@ -1,7 +1,5 @@
 """Number platform for Fan Thermostat configuration."""
 
-from typing import Any
-
 from homeassistant.components.number import NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
@@ -13,14 +11,13 @@ from .const import (
     DEFAULT_MANUAL_OVERRIDE_TIME,
     DEFAULT_MOTION_TIMEOUT,
     DEFAULT_RETRIGGER_TIME,
-    DOMAIN,
     get_device_info,
 )
 from .controller import (
     KEY_MANUAL_OVERRIDE_TIME,
     KEY_MOTION_TIMEOUT,
     KEY_RETRIGGER_TIME,
-    FanThermostatController,
+    get_controller,
 )
 
 
@@ -115,7 +112,7 @@ class FanThermostatNumberEntity(RestoreNumber):
         return self._attr_native_value
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, str]:
         """Return the state attributes."""
         return {"key": self._key}
 
@@ -134,7 +131,7 @@ class FanThermostatNumberEntity(RestoreNumber):
             # Register with the shared controller. Even if the restore raised,
             # the key is marked ready so the climate's first control pass
             # never waits on a damaged entity.
-            controller = self._get_controller()
+            controller = get_controller(self.hass, self._config_entry)
             if controller is not None:
                 controller.register(self._key, self)
 
@@ -152,17 +149,7 @@ class FanThermostatNumberEntity(RestoreNumber):
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass."""
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.unregister(self._key)
         await super().async_will_remove_from_hass()
-
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        data = self.hass.data.get(DOMAIN)
-        if not isinstance(data, dict):
-            return None
-        controller = data.get(self._config_entry.entry_id)
-        if isinstance(controller, FanThermostatController):
-            return controller
-        return None
