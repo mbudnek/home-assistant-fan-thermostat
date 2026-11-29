@@ -6,10 +6,10 @@ from datetime import datetime
 from typing import Any
 
 from homeassistant.components.climate import (
-    ClimateEntity,
     ClimateEntityFeature,
     HVACAction,
     HVACMode,
+    RestoreClimate,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PRECISION_TENTHS, STATE_OFF, STATE_ON, UnitOfTemperature
@@ -21,23 +21,31 @@ from homeassistant.core import (
     State,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
-from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
-    DEFAULT_MANUAL_OVERRIDE_TIME,
-    DEFAULT_MOTION_TIMEOUT,
-    DEFAULT_RETRIGGER_TIME,
     DEFAULT_TARGET_TEMP_HIGH,
     DEFAULT_TARGET_TEMP_LOW,
     DOMAIN,
     STARTUP_GRACE_SECONDS,
     get_device_info,
 )
-from .controller import FanThermostatController
+from .controller import (
+    KEY_MANUAL_OVERRIDE_TIME,
+    KEY_MOTION_TIMEOUT,
+    KEY_RETRIGGER_TIME,
+    KEY_TEMPERATURE_OPERATION,
+    get_controller,
+    number_setting,
+    override_active,
+    platform_for,
+    temperature_operation,
+    unique_id_for,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,7 +86,7 @@ async def async_setup_entry(
     async_add_entities([entity])
 
 
-class FanThermostatClimate(ClimateEntity, RestoreEntity):
+class FanThermostatClimate(RestoreClimate):
     """Representation of a Fan Thermostat climate entity.
 
     This entity acts as a thermostat that controls ceiling fan speed based on
@@ -109,22 +117,22 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
     @property
     def _temperature_operation(self) -> str:
         """Return the configured temperature aggregation (min/max/avg)."""
-        return self._config_entry.data.get("temperature_operation", "max")
+        return temperature_operation(self.hass, self._config_entry)
 
     @property
     def _retrigger_time(self) -> int:
-        """Return current retrigger time from config entry."""
-        return self._config_entry.data.get("retrigger_time", DEFAULT_RETRIGGER_TIME)
+        """Return current retrigger time from the number entity."""
+        return number_setting(self.hass, self._config_entry, KEY_RETRIGGER_TIME)
 
     @property
     def _motion_timeout(self) -> int:
-        """Return current motion timeout from config entry."""
-        return self._config_entry.data.get("motion_timeout", DEFAULT_MOTION_TIMEOUT)
+        """Return current motion timeout from the number entity."""
+        return number_setting(self.hass, self._config_entry, KEY_MOTION_TIMEOUT)
 
     @property
     def _manual_override_time(self) -> int:
-        """Return current manual override time from config entry."""
-        return self._config_entry.data.get("manual_override_time", DEFAULT_MANUAL_OVERRIDE_TIME)
+        """Return current manual override time from the number entity."""
+        return number_setting(self.hass, self._config_entry, KEY_MANUAL_OVERRIDE_TIME)
 
     def __init__(
         self,
@@ -138,10 +146,7 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         """Initialize the Fan Thermostat climate entity."""
         super().__init__()
         self._config_entry = config_entry
-        if config_entry.unique_id:
-            self._attr_unique_id = f"{config_entry.unique_id}_climate"
-        else:
-            self._attr_unique_id = f"{config_entry.entry_id}_climate"
+        self._attr_unique_id = f"{config_entry.unique_id}_climate"
         self._attr_device_info = get_device_info(config_entry, name)
 
         self._temperature_sensor_ids = temperature_sensor_ids
@@ -158,8 +163,16 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         self._retrigger_cancel: Callable[[], None] | None = None
         self._motion_cancel: Callable[[], None] | None = None
         self._startup_ignore_timer: Callable[[], None] | None = None
-        self._target_temp_low: float = config_entry.data.get("target_temp_low", DEFAULT_TARGET_TEMP_LOW)
-        self._target_temp_high: float = config_entry.data.get("target_temp_high", DEFAULT_TARGET_TEMP_HIGH)
+        # False until the readiness gate opens and the startup callback runs.
+        # Event handlers defer until then so a sensor/fan/switch event that
+        # arrives before the configured settings are in place does not act on
+        # stale defaults.
+        self._ready: bool = False
+        # Initial range: the defaults. The runtime range is restored from
+        # the restore cache in async_added_to_hass; the defaults are only the
+        # initial value used until then (and when there is nothing to restore).
+        self._target_temp_low: float = DEFAULT_TARGET_TEMP_LOW
+        self._target_temp_high: float = DEFAULT_TARGET_TEMP_HIGH
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -192,32 +205,22 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
 
     def _manual_override_active(self) -> bool:
         """Return True if the override switch is on (the switch owns the state)."""
-        controller = self._get_controller()
-        return controller is not None and controller.switch is not None and controller.switch.is_on
+        return override_active(self.hass, self._config_entry)
 
     @property
     def available(self) -> bool:
-        has_seen_any = False
-        for sensor_id in self._temperature_sensor_ids:
-            state = self.hass.states.get(sensor_id)
-            if state is not None:
-                has_seen_any = True
-                if state.state != "unavailable":
-                    return True
-        for fan_id in self._fan_controller_ids:
-            state = self.hass.states.get(fan_id)
-            if state is not None:
-                has_seen_any = True
-                if state.state != "unavailable":
-                    return True
-        for sw_id in self._switch_ids:
-            state = self.hass.states.get(sw_id)
-            if state is not None:
-                has_seen_any = True
-                if state.state != "unavailable":
-                    return True
-        if not has_seen_any:
-            return True
+        # Available when any configured input reports a usable state. An
+        # input that is unknown or unavailable (or referenced but never
+        # reported) is not usable, so a typo'd or dead configuration reports
+        # the entity as unavailable rather than letting it look healthy.
+        for entity_id in [
+            *self._temperature_sensor_ids,
+            *self._fan_controller_ids,
+            *self._switch_ids,
+        ]:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state not in ("unknown", "unavailable"):
+                return True
         return False
 
     @property
@@ -235,7 +238,7 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         return self._target_temp_high
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def extra_state_attributes(self) -> dict[str, int]:
         """Return custom extra state attributes."""
         # Only include percentage when the desired speed is > 0
         desired = self._desired_percentage()
@@ -251,11 +254,11 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         # so the switch may be added before (or after) this entity. The switch
         # owns the manual override state, so the climate only queries it; on
         # startup the gate is evaluated fresh for every control pass.
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.climate = self
 
-        # Restore last state
+        # Restore the HVAC mode
         last_state = await self.async_get_last_state()
         if last_state is not None:
             try:
@@ -263,16 +266,22 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
             except ValueError:
                 # Unavailable/unknown/invalid state at shutdown - fall back to FAN_ONLY
                 self._hvac_mode = HVACMode.FAN_ONLY
-            try:
-                # Restore target temperature range from previous state
-                saved_low = last_state.attributes.get("target_temp_low")
-                if saved_low is not None:
-                    self._target_temp_low = float(saved_low)
-                saved_high = last_state.attributes.get("target_temp_high")
-                if saved_high is not None:
-                    self._target_temp_high = float(saved_high)
-            except TypeError, ValueError:
-                pass
+
+        # Restore the target temperature range from the restore cache. The
+        # cache holds the runtime-updated values in native units (never the
+        # display-rounded state attributes), so the setpoints survive
+        # restarts losslessly. The constructor's const defaults are only the
+        # initial range used when there is nothing usable to restore.
+        if (climate_data := await self.async_get_last_climate_data(validate_range=True)) is not None:
+            restored_low = climate_data.native_target_temperature_low
+            restored_high = climate_data.native_target_temperature_high
+            # Only adopt the cached pair when it forms a usable range: both
+            # values present and ordered. A partial or inconsistent pair
+            # (e.g. a hand-edited cache) leaves the constructor defaults in
+            # place rather than a broken or ambiguous range.
+            if restored_low is not None and restored_high is not None and restored_low <= restored_high:
+                self._target_temp_low = restored_low
+                self._target_temp_high = restored_high
 
         # Subscribe to temperature sensors
         for sensor_id in self._temperature_sensor_ids:
@@ -301,22 +310,99 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         # Control fans on startup. The desired speed is recalculated from the
         # current state of the sensors - the fan's speed is never recovered
         # from the previous session (fans may cycle off/on on reboot).
+        #
+        # The startup callback fires once every expected entity (switch,
+        # numbers, and the temperature operation select when configured) is
+        # ready - or has been marked ready as disabled. The first pass must
+        # run with the restored switch override in place (otherwise the fans
+        # can be commanded on while the override is active).
+        controller = get_controller(self.hass, self._config_entry)
+        if controller is not None:
+            controller.add_startup_callback(self._startup_setup)
+        else:
+            self._startup_setup()
+
+    def _startup_setup(self) -> None:
+        """Run once the readiness gate is open: arm the settings listeners and do the first pass."""
+        self._ready = True
+        self._subscribe_to_settings()
+        self._startup_control_pass()
+
+    def _subscribe_to_settings(self) -> None:
+        """Subscribe to the number and select entities that own runtime settings.
+
+        The climate reacts to changes of the configured values by re-arming
+        timers and re-running a control pass. The manual override time is
+        excluded: the switch owns the auto-clear timer and reacts to its
+        change itself.
+        """
+        registry = er.async_get(self.hass)
+        subscriptions = (
+            (KEY_RETRIGGER_TIME, self._handle_retrigger_time_changed),
+            (KEY_MOTION_TIMEOUT, self._handle_motion_timeout_changed),
+            (KEY_TEMPERATURE_OPERATION, self._handle_temperature_operation_changed),
+        )
+        for key, handler in subscriptions:
+            entity_id = registry.async_get_entity_id(platform_for(key), DOMAIN, unique_id_for(self._config_entry, key))
+            if entity_id is None:
+                continue
+
+            @callback
+            def _on_setting_changed(
+                event: Event[EventStateChangedData], _handler: Callable[[], None] = handler
+            ) -> None:
+                _handler()
+
+            self.async_on_remove(async_track_state_change_event(self.hass, {entity_id}, _on_setting_changed))
+
+    def _startup_control_pass(self) -> None:
+        """Run the first control pass and write the state."""
         self._control_fans(self._new_trigger_context())
         self.async_write_ha_state()
 
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        data = self.hass.data.get(DOMAIN)
-        if not isinstance(data, dict):
-            return None
-        controller = data.get(self._config_entry.entry_id)
-        if isinstance(controller, FanThermostatController):
-            return controller
-        return None
+    def _handle_retrigger_time_changed(self) -> None:
+        """Re-arm the retrigger window after the retrigger time changed."""
+        context = self._new_trigger_context()
+        if self._retrigger_cancel is not None:
+            self._cancel_retrigger_timer()
+            if self._retrigger_time > 0:
+                self._retrigger_cancel = async_call_later(
+                    self.hass, self._retrigger_time, self._handle_retrigger_elapsed
+                )
+        self._control_fans(context)
+        self.async_write_ha_state()
+
+    def _handle_motion_timeout_changed(self) -> None:
+        """Re-arm the motion stay-on window after the motion timeout changed."""
+        context = self._new_trigger_context()
+        window_active = self._motion_cancel is not None
+        self._cancel_motion_timer()
+        if self._motion_present_now():
+            # Motion is active: cancel any pending stay-on window.
+            pass
+        elif window_active and self._motion_timeout > 0:
+            # Motion just stopped: keep the fans on for the new timeout.
+            self._motion_cancel = async_call_later(
+                self.hass,
+                self._motion_timeout,
+                self._handle_motion_timeout_elapsed,
+            )
+        self._control_fans(context)
+        self.async_write_ha_state()
+
+    def _handle_temperature_operation_changed(self) -> None:
+        """Re-run a control pass after the temperature operation changed."""
+        context = self._new_trigger_context()
+        self._control_fans(context)
+        self.async_write_ha_state()
 
     @callback
     def _on_state_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle state change events from sensors."""
+        if not self._ready:
+            # Defer every sensor/fan/switch event until the readiness gate is
+            # open: the first pass runs with the restored settings in place.
+            return
         entity_id = event.data.get("entity_id")
         new_state = event.data.get("new_state")
         if new_state is None:
@@ -557,7 +643,7 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         self.async_set_context(context)
         return context
 
-    def _call_service(self, domain: str, service: str, data: dict[str, Any], context: Context) -> None:
+    def _call_service(self, domain: str, service: str, data: dict[str, str | int], context: Context) -> None:
         """Fire-and-forget a service call under a control-pass trigger context.
 
         The state-change event fired by the called entity carries the same
@@ -657,9 +743,10 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         # the external event, the same convention automations use for their
         # own state row. This is a fresh plain child context - the event is
         # not self-initiated, so it must not carry the marker subclass.
-        controller = self._get_controller()
-        if controller is not None and controller.switch is not None:
-            controller.switch.enter(Context(parent_id=context.id) if context is not None else None)
+        controller = get_controller(self.hass, self._config_entry)
+        switch_handle = controller.switch_handle() if controller is not None else None
+        if switch_handle is not None:
+            switch_handle.enter(Context(parent_id=context.id) if context is not None else None)
 
     def _reported_fan_percentage(self, new_state: State | None) -> int | None:
         """Return the reported fan percentage from a state, or None if indeterminate.
@@ -719,6 +806,8 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
         On enter the gate is evaluated fresh for every control pass, so there
         is nothing to record. On exit, automatic control resumes.
         """
+        if not self._ready:
+            return
         if not active:
             self._control_fans(self._new_trigger_context())
         self.async_write_ha_state()
@@ -747,56 +836,15 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
             return
         self._retrigger_cancel = async_call_later(self.hass, self._retrigger_time, self._handle_retrigger_elapsed)
 
-    def handle_settings_changed(self, key: str) -> None:
-        """Reschedule timers after a timer setting changed at runtime.
-
-        Number entities update the config entry directly, so the climate
-        entity is notified to adjust any pending timers to the new value.
-        """
-        if key == "temperature_operation":
-            context = self._new_trigger_context()
-            self._control_fans(context)
-            self.async_write_ha_state()
-        elif key == "motion_timeout":
-            context = self._new_trigger_context()
-            window_active = self._motion_cancel is not None
-            self._cancel_motion_timer()
-            if self._motion_present_now():
-                # Motion is active: cancel any pending stay-on window.
-                pass
-            elif window_active and self._motion_timeout > 0:
-                # Motion just stopped: keep the fans on for the new timeout.
-                self._motion_cancel = async_call_later(
-                    self.hass,
-                    self._motion_timeout,
-                    self._handle_motion_timeout_elapsed,
-                )
-            self._control_fans(context)
-            self.async_write_ha_state()
-        elif key == "retrigger_time":
-            context = self._new_trigger_context()
-            if self._retrigger_cancel is not None:
-                self._cancel_retrigger_timer()
-                if self._retrigger_time > 0:
-                    self._retrigger_cancel = async_call_later(
-                        self.hass, self._retrigger_time, self._handle_retrigger_elapsed
-                    )
-            self._control_fans(context)
-            self.async_write_ha_state()
-        elif key == "manual_override_time":
-            # The switch owns the override state and its auto-clear timer.
-            controller = self._get_controller()
-            if controller is not None and controller.switch is not None:
-                controller.switch.handle_settings_changed(key)
-
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass, cancel all timers."""
         self._cancel_motion_timer()
         self._cancel_retrigger_timer()
         self._cancel_startup_ignore_timer()
-        controller = self._get_controller()
+        controller = get_controller(self.hass, self._config_entry)
         if controller is not None and controller.climate is self:
             controller.climate = None
+        await super().async_will_remove_from_hass()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set the HVAC mode."""
@@ -818,10 +866,25 @@ class FanThermostatClimate(ClimateEntity, RestoreEntity):
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set the target temperature range."""
-        if (target_temp_low := kwargs.get("target_temp_low")) is not None:
-            self._target_temp_low = float(target_temp_low)
-        if (target_temp_high := kwargs.get("target_temp_high")) is not None:
-            self._target_temp_high = float(target_temp_high)
+        # Work on local copies first: the range is only applied once it is
+        # valid, so a rejected call leaves the entity untouched.
+        raw_low = kwargs.get("target_temp_low")
+        raw_high = kwargs.get("target_temp_high")
+        target_temp_low = float(raw_low) if raw_low is not None else self._target_temp_low
+        target_temp_high = float(raw_high) if raw_high is not None else self._target_temp_high
+
+        # The range must stay ordered: the low setpoint must not exceed the
+        # high. (The service handler validates the values passed with the
+        # call; this guards a value against the one already configured.)
+        if target_temp_low > target_temp_high:
+            raise ServiceValidationError("Invalid target temperature range: low setpoint must not exceed high setpoint")
+
+        self._target_temp_low = target_temp_low
+        self._target_temp_high = target_temp_high
+
+        # The range survives restarts automatically: the restore state
+        # machinery persists it (native values) in extra_restore_state_data
+        # and async_added_to_hass restores it on the next setup.
 
         # Temperature change affects fan speed, so recalculate. Service
         # calls set the entity's context to the caller's context; use it as

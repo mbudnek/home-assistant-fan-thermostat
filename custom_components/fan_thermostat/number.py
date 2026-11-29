@@ -1,24 +1,24 @@
 """Number platform for Fan Thermostat configuration."""
 
-import logging
-from typing import Any
-
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import (
     DEFAULT_MANUAL_OVERRIDE_TIME,
     DEFAULT_MOTION_TIMEOUT,
     DEFAULT_RETRIGGER_TIME,
-    DOMAIN,
+    get_device_info,
 )
-from .controller import FanThermostatController
-
-_LOGGER = logging.getLogger(__name__)
+from .controller import (
+    KEY_MANUAL_OVERRIDE_TIME,
+    KEY_MOTION_TIMEOUT,
+    KEY_RETRIGGER_TIME,
+    get_controller,
+)
 
 
 async def async_setup_entry(
@@ -30,7 +30,7 @@ async def async_setup_entry(
 
     retrigger_entity = FanThermostatNumberEntity(
         config_entry=config_entry,
-        key="retrigger_time",
+        key=KEY_RETRIGGER_TIME,
         default_value=DEFAULT_RETRIGGER_TIME,
         min_value=0,
         max_value=3600,
@@ -39,7 +39,7 @@ async def async_setup_entry(
 
     motion_timeout_entity = FanThermostatNumberEntity(
         config_entry=config_entry,
-        key="motion_timeout",
+        key=KEY_MOTION_TIMEOUT,
         default_value=DEFAULT_MOTION_TIMEOUT,
         min_value=0,
         max_value=3600,
@@ -48,7 +48,7 @@ async def async_setup_entry(
 
     override_time_entity = FanThermostatNumberEntity(
         config_entry=config_entry,
-        key="manual_override_time",
+        key=KEY_MANUAL_OVERRIDE_TIME,
         default_value=DEFAULT_MANUAL_OVERRIDE_TIME,
         min_value=0,
         max_value=86400,
@@ -58,8 +58,14 @@ async def async_setup_entry(
     async_add_entities([retrigger_entity, motion_timeout_entity, override_time_entity])
 
 
-class FanThermostatNumberEntity(NumberEntity):
-    """Representation of a configuration number entity."""
+class FanThermostatNumberEntity(RestoreNumber):
+    """Representation of a configuration number entity.
+
+    The value lives in the entity itself (restore cache + entity state), not
+    in the config entry. The entity registers with the shared controller as it
+    is added so the climate entity can coordinate timers and the first control
+    pass around the current configured value.
+    """
 
     _attr_mode = NumberMode.BOX
     _attr_has_entity_name = True
@@ -77,23 +83,17 @@ class FanThermostatNumberEntity(NumberEntity):
         """Initialize the number entity."""
         self._config_entry = config_entry
         self._key = key
-        self._attr_translation_key = key
         self._default_value = default_value
         self._min_value = min_value
         self._max_value = max_value
         self._step = step
 
-        # Use entry_id if unique_id is not set to ensure uniqueness
-        base_uid = config_entry.unique_id or config_entry.entry_id
-        self._attr_unique_id = f"{base_uid}_{self._key}"
+        self._attr_translation_key = key
+        self._attr_unique_id = f"{config_entry.unique_id}_{self._key}"
+        self._attr_native_value = default_value
 
         # Use the device name (config entry title), not the entity name
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, config_entry.entry_id)},
-            name=config_entry.data.get("name", "Fan Thermostat"),
-            manufacturer="Fan Thermostat",
-            model="Configuration",
-        )
+        self._attr_device_info = get_device_info(config_entry, config_entry.data.get("name", "Fan Thermostat"))
 
     @property
     def native_min_value(self) -> float:
@@ -108,46 +108,48 @@ class FanThermostatNumberEntity(NumberEntity):
         return self._step
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
+    def native_value(self) -> float | None:
+        return self._attr_native_value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
         """Return the state attributes."""
         return {"key": self._key}
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
-        # Initialize value from config entry or default
-        current_val = self._config_entry.data.get(self._key, self._default_value)
-        self._attr_native_value = int(current_val)
+        try:
+            # Restore the runtime value from the restore cache, clamped to
+            # the configured range. Without a usable cached value the
+            # configured default stands.
+            if (number_data := await self.async_get_last_number_data()) is not None:
+                value = number_data.native_value
+                if value is not None:
+                    self._attr_native_value = int(min(max(value, self._min_value), self._max_value))
+        finally:
+            # Register with the shared controller. Even if the restore raised,
+            # the key is marked ready so the climate's first control pass
+            # never waits on a damaged entity.
+            controller = get_controller(self.hass, self._config_entry)
+            if controller is not None:
+                controller.register(self._key, self)
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the current value with bounds validation."""
-        # Validate against min/max values
+        # Validate against min/max values. The number service validates and
+        # clamps before calling this entity; this guard covers direct calls.
         if value < self._min_value or value > self._max_value:
-            _LOGGER.warning(
-                "Value %s for %s out of range [%d, %d]", value, self._key, int(self._min_value), int(self._max_value)
+            raise ServiceValidationError(
+                f"Value {value} for {self._key} out of range [{self._min_value}, {self._max_value}]"
             )
-            return
 
-        new_data = {**self._config_entry.data}
-        new_data[self._key] = int(value)
-
-        # Update config entry in storage and memory
-        self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-
-        # Update internal state immediately so UI reflects change without reload
         self._attr_native_value = int(value)
+        self.async_write_ha_state()
 
-        # Adjust any pending timers to the new value
-        controller = self._get_controller()
-        if controller is not None and controller.climate is not None:
-            controller.climate.handle_settings_changed(self._key)
-
-    def _get_controller(self) -> FanThermostatController | None:
-        """Return the shared controller for this config entry, if available."""
-        data = self.hass.data.get(DOMAIN)
-        if not isinstance(data, dict):
-            return None
-        controller = data.get(self._config_entry.entry_id)
-        if isinstance(controller, FanThermostatController):
-            return controller
-        return None
+    async def async_will_remove_from_hass(self) -> None:
+        """When entity will be removed from hass."""
+        controller = get_controller(self.hass, self._config_entry)
+        if controller is not None:
+            controller.unregister(self._key)
+        await super().async_will_remove_from_hass()

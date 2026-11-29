@@ -1,25 +1,201 @@
 """Shared runtime state for a Fan Thermostat config entry."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from homeassistant.components.number import NumberEntity
+from homeassistant.components.select import SelectEntity
+from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+
+from .const import DOMAIN
 
 if TYPE_CHECKING:
     from .climate import FanThermostatClimate
     from .switch import FanThermostatManualOverride
 
+# Keys of the entities that coordinate startup readiness. The switch and
+# the three number settings are always expected; the temperature operation
+# select is only expected when multiple temperature sensors are configured
+# (the select platform only creates the entity in that case).
+KEY_SWITCH = "switch"
+KEY_RETRIGGER_TIME = "retrigger_time"
+KEY_MOTION_TIMEOUT = "motion_timeout"
+KEY_MANUAL_OVERRIDE_TIME = "manual_override_time"
+KEY_TEMPERATURE_OPERATION = "temperature_operation"
+
+_KEY_PLATFORM = {
+    KEY_SWITCH: "switch",
+    KEY_TEMPERATURE_OPERATION: "select",
+}
+
+# unique_id suffix per key (the switch uses the "override" suffix).
+_KEY_UNIQUE_SUFFIX = {
+    KEY_SWITCH: "override",
+}
+
+
+def expected_keys(config_entry: ConfigEntry) -> list[str]:
+    """Return the list of expected entity keys for this config entry."""
+    keys = [KEY_SWITCH, KEY_RETRIGGER_TIME, KEY_MOTION_TIMEOUT, KEY_MANUAL_OVERRIDE_TIME]
+    temperature_sensors = config_entry.data.get("temperature_sensors", [])
+    if len(temperature_sensors) >= 2:
+        keys.append(KEY_TEMPERATURE_OPERATION)
+    return keys
+
+
+def unique_id_for(config_entry: ConfigEntry, key: str) -> str:
+    """Return the entity unique_id for an expected key."""
+    suffix = _KEY_UNIQUE_SUFFIX.get(key, key)
+    return f"{config_entry.unique_id}_{suffix}"
+
+
+def platform_for(key: str) -> str:
+    """Return the entity platform for an expected key."""
+    return _KEY_PLATFORM.get(key, "number")
+
 
 class FanThermostatController:
-    """Shared reference between the climate entity and the manual override switch.
+    """Shared reference between an integration's entities.
 
-    Platforms are set up concurrently (climate, number, switch), so neither
-    entity can reliably rely on the other being registered at setup time.
-    Both entities register themselves here as they are added; each side then
-    syncs state from the other when it becomes available.
+    Platforms are set up concurrently (climate, number, select, switch), so
+    neither entity can reliably rely on the other being registered at setup
+    time. Every expected entity registers itself here as it is added; the
+    first control pass is deferred until all expected entities are ready
+    (a disabled entity is never added, so it is marked ready from the
+    registry scan in the config entry setup instead).
+
+    Disabled entities hold no state and are treated as feature-off/0: they
+    never register, and their handles simply read back as missing.
+
+    Startup callbacks queue on the controller and fire once every expected
+    key is ready - the climate registers its first-pass callback here.
     """
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
+    def __init__(self, config_entry: ConfigEntry, expected: list[str]) -> None:
         """Initialize the controller."""
         self.config_entry = config_entry
         self.climate: FanThermostatClimate | None = None
-        self.switch: FanThermostatManualOverride | None = None
+        self._expected = set(expected)
+        self._ready: set[str] = set()
+        self._entities: dict[str, NumberEntity | SelectEntity | SwitchEntity] = {}
+        self._startup_callbacks: list[Callable[[], None]] = []
+        self._gate_open = False
+
+    def mark_disabled_entities_ready(self, registry: er.EntityRegistry) -> None:
+        """Mark disabled entities ready from the registry.
+
+        A disabled entity is never added to hass, so async_added_to_hass
+        never runs for it and the readiness gate would wait forever. A
+        disabled entity holds no state, so marking it ready is correct.
+        """
+        for key in self._expected:
+            entity_id = registry.async_get_entity_id(platform_for(key), DOMAIN, unique_id_for(self.config_entry, key))
+            if entity_id is None:
+                continue
+            registry_entry = registry.async_get(entity_id)
+            if registry_entry is not None and registry_entry.disabled:
+                self.mark_ready(key)
+
+    def register(self, key: str, entity: NumberEntity | SelectEntity | SwitchEntity) -> None:
+        """Register an entity and mark its key ready."""
+        self._entities[key] = entity
+        self.mark_ready(key)
+
+    def unregister(self, key: str) -> None:
+        """Remove an entity from the registry (runtime disable/unload)."""
+        self._entities.pop(key, None)
+
+    def mark_ready(self, key: str) -> None:
+        """Mark a key ready and fire startup callbacks when the gate opens."""
+        self._ready.add(key)
+        if not self._gate_open and self._ready >= self._expected:
+            self._gate_open = True
+            callbacks = self._startup_callbacks
+            self._startup_callbacks = []
+            for callback in callbacks:
+                callback()
+
+    def add_startup_callback(self, callback: Callable[[], None]) -> None:
+        """Register a callback to run once all expected entities are ready.
+
+        If the gate is already open the callback runs immediately; otherwise
+        it runs when the gate opens.
+        """
+        if self._gate_open:
+            callback()
+        else:
+            self._startup_callbacks.append(callback)
+
+    def entity_handle(self, key: str) -> NumberEntity | SelectEntity | SwitchEntity | None:
+        """Return the registered entity for a key, if any."""
+        return self._entities.get(key)
+
+    def number_handle(self, key: str) -> NumberEntity | None:
+        """Return the registered number entity for a key, if any."""
+        entity = self._entities.get(key)
+        return entity if isinstance(entity, NumberEntity) else None
+
+    def select_handle(self) -> SelectEntity | None:
+        """Return the registered temperature operation select, if any."""
+        entity = self._entities.get(KEY_TEMPERATURE_OPERATION)
+        return entity if isinstance(entity, SelectEntity) else None
+
+    def switch_handle(self) -> FanThermostatManualOverride | None:
+        """Return the registered manual override switch, if any."""
+        # Imported lazily: importing the switch module here would be circular
+        # (the switch platform registers with the controller).
+        from .switch import FanThermostatManualOverride
+
+        entity = self._entities.get(KEY_SWITCH)
+        return entity if isinstance(entity, FanThermostatManualOverride) else None
+
+
+def get_controller(hass: HomeAssistant, config_entry: ConfigEntry) -> FanThermostatController | None:
+    """Return the shared controller for a config entry, if registered."""
+    data = hass.data.get(DOMAIN)
+    if not isinstance(data, dict):
+        return None
+    controller = data.get(config_entry.entry_id)
+    return controller if isinstance(controller, FanThermostatController) else None
+
+
+def number_setting(hass: HomeAssistant, config_entry: ConfigEntry, key: str, default: int = 0) -> int:
+    """Return the current integer value of a number setting, or the default.
+
+    A disabled or not-yet-ready number entity holds no value, so the default
+    is returned in that case.
+    """
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return default
+    handle = controller.number_handle(key)
+    if handle is None or handle.native_value is None:
+        return default
+    return int(handle.native_value)
+
+
+def temperature_operation(hass: HomeAssistant, config_entry: ConfigEntry, default: str = "max") -> str:
+    """Return the configured temperature aggregation, or the default.
+
+    A disabled or not-yet-ready select holds no option, so the default is
+    returned in that case.
+    """
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return default
+    handle = controller.select_handle()
+    if handle is None or handle.current_option is None:
+        return default
+    return handle.current_option
+
+
+def override_active(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Return True if the manual override switch is currently on."""
+    controller = get_controller(hass, config_entry)
+    if controller is None:
+        return False
+    handle = controller.switch_handle()
+    return handle is not None and handle.is_on

@@ -36,9 +36,9 @@ from pytest_homeassistant.common import (
     mock_restore_cache,
 )
 
-from custom_components.fan_thermostat.const import STARTUP_GRACE_SECONDS
+from custom_components.fan_thermostat.const import DOMAIN, STARTUP_GRACE_SECONDS
 
-from . import setup_integration
+from . import set_number_value, setup_integration
 
 
 async def _advance_past_startup_window(hass: HomeAssistant) -> None:
@@ -53,6 +53,7 @@ async def test_climate_entity_exists(
     entity_registry: er.EntityRegistry,
 ) -> None:
     """Test that the climate entity is created."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
@@ -83,6 +84,7 @@ async def test_climate_initial_state(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test the initial state of the climate entity."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
@@ -99,6 +101,7 @@ async def test_set_hvac_mode_fan_only(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test setting HVAC mode to fan_only."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     await hass.services.async_call(
@@ -164,6 +167,7 @@ async def test_set_temperature(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test setting the target temperature range."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     # Set both low and high temperatures
@@ -260,14 +264,14 @@ async def test_multiple_temperature_sensors_max_by_default(
     """Test that multiple temperature sensors are combined with max by default."""
     await setup_integration(hass, mock_config_entry_multiple_sensors)
 
-    # Set two temperatures: 69 and 71 -> max 71 (above target_temp_low=70)
-    hass.states.async_set("sensor.living_room_temp_1", "69.0", {"device_class": "temperature"})
-    hass.states.async_set("sensor.living_room_temp_2", "71.0", {"device_class": "temperature"})
+    # Set two temperatures: 73 and 74 -> max 74 (above target_temp_low=72)
+    hass.states.async_set("sensor.living_room_temp_1", "73.0", {"device_class": "temperature"})
+    hass.states.async_set("sensor.living_room_temp_2", "74.0", {"device_class": "temperature"})
 
     climate_state = hass.states.get("climate.living_room_fan_thermostat")
     assert climate_state is not None
-    # Max is 71, target_low=70, target_high=78 (range=8) -> ((71-70)/8)*100 = 12.5 -> 12
-    assert climate_state.attributes.get("percentage") == 12
+    # Max is 74, target_low=72, target_high=78 (range=6) -> ((74-72)/6)*100 = 33.3 -> 33
+    assert climate_state.attributes.get("percentage") == 33
 
     # Now set to 74 and 78 -> max 78 (at target_high) -> 100%
     hass.states.async_set("sensor.living_room_temp_1", "74.0", {"device_class": "temperature"})
@@ -298,7 +302,7 @@ async def test_multiple_temperature_sensors_avg(
 
     climate_state = hass.states.get("climate.living_room_fan_thermostat")
     assert climate_state is not None
-    # Average is 70, which equals target_low, so fan should be off
+    # Average is 70, which is below target_low=72, so the fan is off
     assert climate_state.attributes.get("percentage") is None
 
     hass.states.async_set("sensor.living_room_temp_1", "74.0", {"device_class": "temperature"})
@@ -306,8 +310,8 @@ async def test_multiple_temperature_sensors_avg(
 
     climate_state = hass.states.get("climate.living_room_fan_thermostat")
     assert climate_state is not None
-    # Average is 76, target_low is 70, target_high is 78 (range=8) -> ((76-70)/8)*100 = 75%
-    assert climate_state.attributes.get("percentage") == 75
+    # Average is 76, target_low is 72, target_high is 78 (range=6) -> ((76-72)/6)*100 = 66.7 -> 67
+    assert climate_state.attributes.get("percentage") == 67
 
 
 async def test_multiple_temperature_sensors_min_and_select_entity(
@@ -330,7 +334,7 @@ async def test_multiple_temperature_sensors_min_and_select_entity(
     assert climate_state is not None
     assert climate_state.attributes.get("percentage") == 100
 
-    # Switch to min via the select entity -> 74 -> ((74-70)/8)*100 = 50%
+    # Switch to min via the select entity -> 74 -> ((74-72)/6)*100 = 33.3 -> 33
     await hass.services.async_call(
         "select",
         "select_option",
@@ -341,7 +345,7 @@ async def test_multiple_temperature_sensors_min_and_select_entity(
 
     climate_state = hass.states.get("climate.living_room_fan_thermostat")
     assert climate_state is not None
-    assert climate_state.attributes.get("percentage") == 50
+    assert climate_state.attributes.get("percentage") == 33
 
 
 async def test_motion_sensor_turns_fan_off(
@@ -350,6 +354,7 @@ async def test_motion_sensor_turns_fan_off(
 ) -> None:
     """Test that motion sensors turn the fan off after the motion timeout."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
 
     # Set temperature above setpoint
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -381,6 +386,7 @@ async def test_motion_sensor_turns_fan_on(
 ) -> None:
     """Test that motion sensors turn the fan back on when active."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
 
     # Set temperature above setpoint
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -462,6 +468,7 @@ async def test_manual_override_exit_turns_off_fan_when_fan_is_on(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Low temperature: thermostat keeps the fan off
     hass.states.async_set("sensor.bedroom_temp", "70.0", {"device_class": "temperature"})
@@ -508,6 +515,7 @@ async def test_manual_override_exit_changes_fan_speed_when_fan_is_on(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temp 75 -> thermostat wants 50%
     hass.states.async_set("sensor.bedroom_temp", "75.0", {"device_class": "temperature"})
@@ -553,6 +561,7 @@ async def test_manual_override_exit_turns_fan_on_when_fan_is_off(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temp 85 -> thermostat wants 100%
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -631,6 +640,7 @@ async def test_switches_controlled(
     mock_config_entry_with_switches: MockConfigEntry,
 ) -> None:
     """Test that switches are controlled when fans would be controlled."""
+    hass.states.async_set("sensor.box_fan_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry_with_switches)
 
     # Verify climate entity exists and is in FAN_ONLY mode
@@ -702,11 +712,41 @@ async def test_climate_entity_available(
     assert climate_state.state == "unavailable"
 
 
+async def test_climate_entity_available_unknown_state(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the climate entity is unavailable when all inputs report unknown."""
+    # Report "unknown" states for the temperature sensor and the fan
+    hass.states.async_set("sensor.bedroom_temp", "unknown", {"device_class": "temperature"})
+    hass.states.async_set("fan.bedroom_fan", "unknown", {"supported_features": 1})
+
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.state == "unavailable"
+
+
+async def test_climate_entity_available_never_reported(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the climate entity is unavailable when inputs were never reported."""
+    # No states seeded: every configured input is referenced but never reported
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.state == "unavailable"
+
+
 async def test_climate_hvac_action(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test that the climate entity reports the correct HVAC action."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     # Initially, no temperature set yet, mode=FAN_ONLY so action is IDLE (not OFF since we're not in OFF mode)
@@ -741,6 +781,7 @@ async def test_climate_native_temperature_unit(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test that the climate entity reports Fahrenheit as the temperature unit."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
@@ -787,6 +828,8 @@ async def test_retrigger_time_blocks_fan_restart(
 ) -> None:
     """Test that retrigger time blocks the fan from restarting after the motion timeout."""
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 300)
 
     # Set temperature above setpoint: fan at 100%
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -834,12 +877,13 @@ async def test_retrigger_time_blocks_fan_restart_without_motion_sensors(
 ) -> None:
     """Test that retrigger time blocks a temperature-driven fan restart (no motion sensors)."""
     await setup_integration(hass, mock_config_entry_no_motion)
+    await set_number_value(hass, "number.office_fan_thermostat_retrigger_time", 60)
 
-    # Above the low setpoint: fan runs (75 -> (75-70)/(82-70) = ~42%)
+    # Above the low setpoint: fan runs (75 -> (75-72)/(78-72) = 50%)
     hass.states.async_set("sensor.office_temp", "75.0", {"device_class": "temperature"})
     climate_state = hass.states.get("climate.office_fan_thermostat")
     assert climate_state is not None
-    assert climate_state.attributes.get("percentage") == 42
+    assert climate_state.attributes.get("percentage") == 50
 
     # Temperature drops below the low setpoint: fans turn off, retrigger window starts
     hass.states.async_set("sensor.office_temp", "65.0", {"device_class": "temperature"})
@@ -860,7 +904,7 @@ async def test_retrigger_time_blocks_fan_restart_without_motion_sensors(
     await hass.async_block_till_done()
     climate_state = hass.states.get("climate.office_fan_thermostat")
     assert climate_state is not None
-    assert climate_state.attributes.get("percentage") == 42
+    assert climate_state.attributes.get("percentage") == 50
 
 
 async def test_restore_unavailable_state_does_not_crash(
@@ -870,6 +914,7 @@ async def test_restore_unavailable_state_does_not_crash(
     """Test that an unavailable last state is restored as FAN_ONLY instead of crashing."""
     mock_restore_cache(hass, [State("climate.bedroom_fan_thermostat", "unavailable")])
 
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
@@ -894,6 +939,7 @@ async def test_external_change_enters_manual_override(
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
 
     # Temperature event: thermostat drives the fan itself (self-initiated)
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
@@ -1166,6 +1212,7 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
             external_context_ids.append(event.context.id)
 
     await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
     hass.bus.async_listen(EVENT_STATE_CHANGED, _listener)
 
     # Temperature event: thermostat wants 100%. No fan service handler is
@@ -1190,6 +1237,350 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
     assert switch_state.context.id != external_context_id
     # ...and it is not a marker context (the event is not ours)
     assert not isinstance(switch_state.context, _ControlPassContext)
+
+
+async def test_set_temperature_persists_via_restore_cache(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that setting the target temperature range is persisted for restore."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_TEMPERATURE,
+        {
+            ATTR_ENTITY_ID: "climate.bedroom_fan_thermostat",
+            "target_temp_low": 70.0,
+            "target_temp_high": 80.0,
+        },
+        blocking=True,
+    )
+
+    # The range lives in the restore cache (native values), not the config
+    # entry.
+    assert mock_config_entry.data.get("target_temp_low") is None
+    assert mock_config_entry.data.get("target_temp_high") is None
+
+    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
+    entity = controller.climate
+    assert entity is not None
+    extra_data = entity.extra_restore_state_data
+    assert extra_data is not None
+    stored = extra_data.as_dict()
+    assert stored["native_target_temperature_low"] == 70.0
+    assert stored["native_target_temperature_high"] == 80.0
+
+
+async def test_set_temperature_rejects_degenerate_range(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the entity rejects a range whose low setpoint exceeds the high."""
+    from homeassistant.exceptions import ServiceValidationError
+
+    from custom_components.fan_thermostat.const import DOMAIN
+
+    # Seed the temperature sensor so the entity is available and the state
+    # attributes carry the target range.
+    hass.states.async_set("sensor.bedroom_temp", "74.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
+    entity = controller.climate
+    assert entity is not None
+
+    # Raising the low setpoint above the existing high (78) must fail.
+    with pytest.raises(ServiceValidationError):
+        await entity.async_set_temperature(target_temp_low=80.0)
+
+    # The configured range is untouched: no half-applied state.
+    assert entity.native_target_temperature_low == 72.0
+    assert entity.native_target_temperature_high == 78.0
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes["target_temp_low"] == 72.0
+    assert climate_state.attributes["target_temp_high"] == 78.0
+
+    # The stored range is unchanged as well.
+    extra_data = entity.extra_restore_state_data
+    assert extra_data is not None
+    stored = extra_data.as_dict()
+    assert stored["native_target_temperature_low"] == 72.0
+    assert stored["native_target_temperature_high"] == 78.0
+
+
+async def test_restored_target_range_from_cache(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the target range is restored from the cache, not the config entry."""
+    from pytest_homeassistant.common import mock_restore_cache_with_extra_data
+
+    # The cache holds a fresher native range distinct from the config entry's
+    # initial 72/78; the state attributes carry the stale values.
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(
+                    "climate.bedroom_fan_thermostat",
+                    "fan_only",
+                    attributes={
+                        "target_temp_low": 72.0,
+                        "target_temp_high": 78.0,
+                        "temperature_unit": "°F",
+                    },
+                ),
+                {
+                    "native_current_temperature": 74.0,
+                    "native_target_temperature": None,
+                    "native_target_temperature_high": 85.0,
+                    "native_target_temperature_low": 71.0,
+                    "native_temperature_unit": "°F",
+                },
+            )
+        ],
+    )
+
+    hass.states.async_set("sensor.bedroom_temp", "74.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes["target_temp_low"] == 71.0
+    assert climate_state.attributes["target_temp_high"] == 85.0
+
+
+async def test_set_temperature_survives_reload(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the set target temperature range is kept across a reload."""
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    await hass.services.async_call(
+        CLIMATE_DOMAIN,
+        SERVICE_SET_TEMPERATURE,
+        {
+            ATTR_ENTITY_ID: "climate.bedroom_fan_thermostat",
+            "target_temp_low": 70.0,
+            "target_temp_high": 80.0,
+        },
+        blocking=True,
+    )
+
+    # Simulate a restart: unload the entry and set it up again.
+    assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes["target_temp_low"] == 70.0
+    assert climate_state.attributes["target_temp_high"] == 80.0
+
+
+async def test_startup_pass_respects_restored_override(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the first control pass does not command fans while a restored override is active."""
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    # Override was on at shutdown (10s into a 300s override).
+    mock_restore_cache(
+        hass,
+        [
+            State(
+                "switch.bedroom_fan_thermostat_manual_override",
+                "on",
+                last_changed=dt_util.utcnow() - timedelta(seconds=10),
+            )
+        ],
+    )
+
+    # Temperature above the high setpoint: the pass would command full speed.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    assert recorded == []
+
+    # The restored override is active.
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+
+async def test_startup_pass_commands_fans_when_no_override_restored(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the first control pass commands fans on startup when nothing is overridden."""
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    # Temperature above the high setpoint: the pass commands full speed.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    assert ("set_percentage", "fan.bedroom_fan", 100) in recorded
+
+
+async def test_startup_pass_runs_when_switch_is_disabled(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that the first control pass runs even when the override switch is disabled.
+
+    A disabled switch is never added, so async_added_to_hass never runs and
+    the switch never marks the controller ready. The climate's first control
+    pass must still run or the fans would never be commanded at startup.
+    """
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    # Disable the override switch through the entity registry before the entry
+    # is set up, as a user would before a restart.
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_override",
+        suggested_object_id="bedroom_fan_thermostat_manual_override",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    # Temperature above the high setpoint: the pass commands full speed.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    # The first control pass still ran with the disabled switch in place.
+    assert ("set_percentage", "fan.bedroom_fan", 100) in recorded
+
+
+async def test_motion_timeout_change_re_arms_timer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Changing the motion timeout re-arms the stay-on window with the new value."""
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window starts.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Re-configure the timeout to 600s: the armed timer is re-armed with the new value.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 600)
+
+    # Just past the old 300s mark the window is still pending.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # The new 600s window elapses: the fan turns off.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_disabled_motion_timeout_number_keeps_fan_off_after_motion_stops(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A disabled motion timeout number is treated as 0: no stay-on window."""
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "number",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_motion_timeout",
+        suggested_object_id="bedroom_fan_thermostat_motion_timeout",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: with the timeout disabled there is no stay-on window, so
+    # the fans are commanded off immediately.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_runtime_removal_of_motion_timeout_cancels_armed_timer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Removing the motion timeout number at runtime cancels the armed stay-on window."""
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window is armed.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Disable the number at runtime (as the UI would): the armed window is cancelled.
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "number.bedroom_fan_thermostat_motion_timeout",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    await hass.async_block_till_done()
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # The old timer must not fire afterwards either.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
 
 
 async def test_celsius_sensor_converted_to_native(
