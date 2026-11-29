@@ -22,7 +22,6 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util.unit_conversion import TemperatureConverter
@@ -30,7 +29,6 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from .const import (
     DEFAULT_TARGET_TEMP_HIGH,
     DEFAULT_TARGET_TEMP_LOW,
-    DOMAIN,
     STARTUP_GRACE_SECONDS,
     get_device_info,
 )
@@ -42,10 +40,9 @@ from .controller import (
     get_controller,
     number_setting,
     override_active,
-    platform_for,
     temperature_operation,
-    unique_id_for,
 )
+from .settings_subscription import SettingsSubscription
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -168,6 +165,10 @@ class FanThermostatClimate(RestoreClimate):
         # arrives before the configured settings are in place does not act on
         # stale defaults.
         self._ready: bool = False
+        # Live subscriptions to the settings entities (the retrigger and
+        # motion-timeout numbers and the temperature-operation select), keyed
+        # by setting key. Re-established whenever the climate is (re-)added.
+        self._settings_subscriptions: dict[str, SettingsSubscription] = {}
         # Initial range: the defaults. The runtime range is restored from
         # the restore cache in async_added_to_hass; the defaults are only the
         # initial value used until then (and when there is nothing to restore).
@@ -335,25 +336,23 @@ class FanThermostatClimate(RestoreClimate):
         timers and re-running a control pass. The manual override time is
         excluded: the switch owns the auto-clear timer and reacts to its
         change itself.
+
+        The subscriptions are re-established against the current entity_id of
+        each settings entity on every re-add (e.g. a registry rename removes
+        and re-adds the climate entity), and each subscription re-resolves the
+        entity_id per event so a rename of a settings entity cannot leave a
+        stale track behind.
         """
-        registry = er.async_get(self.hass)
+        for subscription in self._settings_subscriptions.values():
+            subscription.cancel()
+        self._settings_subscriptions = {}
         subscriptions = (
             (KEY_RETRIGGER_TIME, self._handle_retrigger_time_changed),
             (KEY_MOTION_TIMEOUT, self._handle_motion_timeout_changed),
             (KEY_TEMPERATURE_OPERATION, self._handle_temperature_operation_changed),
         )
         for key, handler in subscriptions:
-            entity_id = registry.async_get_entity_id(platform_for(key), DOMAIN, unique_id_for(self._config_entry, key))
-            if entity_id is None:
-                continue
-
-            @callback
-            def _on_setting_changed(
-                event: Event[EventStateChangedData], _handler: Callable[[], None] = handler
-            ) -> None:
-                _handler()
-
-            self.async_on_remove(async_track_state_change_event(self.hass, {entity_id}, _on_setting_changed))
+            self._settings_subscriptions[key] = SettingsSubscription(self, self.hass, self._config_entry, key, handler)
 
     def _startup_control_pass(self) -> None:
         """Run the first control pass and write the state."""

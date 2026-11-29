@@ -19,23 +19,21 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import Context, Event, EventStateChangedData, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, get_device_info
+from .const import get_device_info
 from .controller import (
     KEY_MANUAL_OVERRIDE_TIME,
     KEY_SWITCH,
     FanThermostatController,
     get_controller,
     number_setting,
-    platform_for,
-    unique_id_for,
 )
+from .settings_subscription import SettingsSubscription
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,6 +112,9 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
         self._is_on = False
         self._auto_clear_cancel: Callable[[], None] | None = None
         self._override_end: datetime | None = None
+        # Live subscription to the manual_override_time number entity,
+        # re-established whenever the switch is (re-)added.
+        self._override_time_subscription: SettingsSubscription | None = None
 
     @property
     def _manual_override_time(self) -> int:
@@ -158,20 +159,16 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
     def _subscribe_to_override_time(self) -> None:
         """Subscribe to the manual_override_time number entity.
 
-        The number entity owns the configured time; a state change (or the
-        entity disappearing) must re-arm or cancel the auto-clear timer here.
+        The number entity owns the configured time; a genuine state change
+        must re-arm or cancel the auto-clear timer here. The subscription
+        re-resolves the entity_id from the registry per event, so a registry
+        rename of the number entity cannot leave a stale track behind.
         """
-        registry = er.async_get(self.hass)
-        entity_id = registry.async_get_entity_id(
-            platform_for(KEY_MANUAL_OVERRIDE_TIME),
-            DOMAIN,
-            unique_id_for(self._config_entry, KEY_MANUAL_OVERRIDE_TIME),
-        )
-        if entity_id is None:
-            return
+        if self._override_time_subscription is not None:
+            self._override_time_subscription.cancel()
+            self._override_time_subscription = None
 
-        @callback
-        def _on_override_time_changed(_event: Event[EventStateChangedData]) -> None:
+        def _on_override_time_changed() -> None:
             # Unload/shutdown teardown fires events too (e.g. the number
             # platform removing the entity); ignore them so the persisted
             # end time survives the unload for the next restart.
@@ -181,7 +178,13 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
             # Re-arm (or cancel the timer) with the current configured time.
             self._reschedule_auto_clear()
 
-        self.async_on_remove(async_track_state_change_event(self.hass, {entity_id}, _on_override_time_changed))
+        self._override_time_subscription = SettingsSubscription(
+            self,
+            self.hass,
+            self._config_entry,
+            KEY_MANUAL_OVERRIDE_TIME,
+            _on_override_time_changed,
+        )
 
     async def _restore_override(self, controller: FanThermostatController | None) -> None:
         """Restore the manual override from the last state.

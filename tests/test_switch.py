@@ -359,6 +359,61 @@ async def test_switch_restore_persisted_end_time_survives_multiple_restarts(
         assert switch_state.state == STATE_OFF
 
 
+async def test_manual_override_time_rename_keeps_rearming(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A registry rename of the override-time number does not break the auto-clear timer.
+
+    The entity registry update removes and re-adds the number entity; the
+    switch must follow the renamed entity and still re-arm the timer on
+    change. The rename itself must not clear the pending timer.
+    """
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
+
+    # Enter the override: the 300s auto-clear timer is armed.
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: "switch.bedroom_fan_thermostat_manual_override"},
+        blocking=True,
+    )
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+    # Rename the entity via the entity registry (as the UI would).
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "number.bedroom_fan_thermostat_manual_override_time",
+        new_entity_id="number.bedroom_fan_thermostat_manual_override_time_renamed",
+    )
+    await hass.async_block_till_done()
+
+    # The rename must not cancel the pending auto-clear.
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+    # Re-configure the renamed entity: the timer is re-armed with the new value.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time_renamed", 600)
+
+    # Just past the old 300s mark the override is still on.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+    # The new 600s window elapses: the override clears.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_OFF
+
+
 async def test_switch_stays_on_when_manual_override_time_number_is_disabled(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

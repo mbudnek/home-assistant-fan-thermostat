@@ -1583,6 +1583,61 @@ async def test_runtime_removal_of_motion_timeout_cancels_armed_timer(
     assert climate_state.attributes.get("percentage") is None
 
 
+async def test_motion_timeout_rename_keeps_reacting(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A registry rename of the motion timeout number does not break the stay-on window.
+
+    The entity registry update removes and re-adds the number entity; the
+    climate must follow the renamed entity and still react to its changes.
+    """
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window starts.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Rename the entity via the entity registry (as the UI would).
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "number.bedroom_fan_thermostat_motion_timeout",
+        new_entity_id="number.bedroom_fan_thermostat_motion_timeout_renamed",
+    )
+    await hass.async_block_till_done()
+
+    # The removal and re-add events must not cancel or disturb the armed window.
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Re-configure the renamed entity: the armed timer is re-armed with the new value.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout_renamed", 600)
+
+    # Just past the old 300s mark the window is still pending.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # The new 600s window elapses: the fan turns off.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
 async def test_celsius_sensor_converted_to_native(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
