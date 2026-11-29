@@ -1685,15 +1685,17 @@ async def test_temperature_sensor_rename_keeps_reacting_and_persists(
     assert climate_state.attributes.get("percentage") is None
 
 
-async def test_temperature_sensor_removal_drops_entity(
+async def test_temperature_sensor_removal_keeps_configuration(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
-    """Deleting a configured external sensor drops it from lists and entry data.
+    """Deleting a configured external sensor keeps the configuration.
 
-    The registry removal must remove the sensor from the climate's in-memory
-    lists and the config entry data, and the climate must stop reacting to
-    it.
+    Registry removal is not always permanent (re-pairing a device, a crashed
+    integration re-adding, an accidental delete), so the id stays in the
+    in-memory lists and the config entry data, and the state track stays
+    registered. The stale percentage attribute is cleared by re-writing the
+    state, and the entity is picked up again if it comes back.
     """
     from custom_components.fan_thermostat.const import DOMAIN
 
@@ -1710,25 +1712,30 @@ async def test_temperature_sensor_removal_drops_entity(
     assert climate_state.attributes.get("percentage") == 100
 
     # Remove the entity from the registry (as the platform would when the
-    # sensor disappears).
+    # sensor disappears). The owning platform removes the state too.
     registry.async_remove("sensor.bedroom_temp")
+    hass.states.async_remove("sensor.bedroom_temp")
     await hass.async_block_till_done()
 
-    # The sensor is dropped from the config entry data.
-    assert mock_config_entry.data["temperature_sensors"] == []
+    # The id stays in the config entry data and the in-memory list.
+    assert mock_config_entry.data["temperature_sensors"] == ["sensor.bedroom_temp"]
+    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
+    entity = controller.climate
+    assert entity is not None
+    assert entity._temperature_sensor_ids == ["sensor.bedroom_temp"]
 
-    # The climate no longer tracks the sensor: a state change on it is inert.
-    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
-    await hass.async_block_till_done()
+    # The stale percentage attribute is cleared by re-writing the state.
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
     assert climate_state is not None
     assert climate_state.attributes.get("percentage") is None
 
-    # The in-memory list is dropped as well.
-    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
-    entity = controller.climate
-    assert entity is not None
-    assert entity._temperature_sensor_ids == []
+    # If the entity returns (same id, as a re-paired device would), the
+    # still-registered state track picks it up again.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
 
 
 async def test_celsius_sensor_converted_to_native(

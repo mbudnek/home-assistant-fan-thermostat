@@ -172,8 +172,9 @@ class FanThermostatClimate(RestoreClimate):
         # Live state-change and registry-update tracks for the configured
         # external entities (temperature/fan/motion/switch), keyed by the
         # entity_id each track was established for. Re-established on a
-        # registry rename and torn down on registry removal (see
-        # _handle_external_entity_registry_change).
+        # registry rename (see _handle_external_entity_registry_change);
+        # kept across registry removals so the entity is picked up again
+        # if it returns with the same id.
         self._external_tracks: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {}
         # Initial range: the defaults. The runtime range is restored from
         # the restore cache in async_added_to_hass; the defaults are only the
@@ -383,7 +384,7 @@ class FanThermostatClimate(RestoreClimate):
         )
         self._external_tracks[entity_id] = (state_cancel, registry_cancel)
 
-    def _unttrack_external_entity(self, entity_id: str) -> None:
+    def _untrack_external_entity(self, entity_id: str) -> None:
         """Tear the state-change and registry-update tracks for an external entity down."""
         tracks = self._external_tracks.pop(entity_id, None)
         if tracks is None:
@@ -394,19 +395,28 @@ class FanThermostatClimate(RestoreClimate):
     def _cancel_external_tracks(self) -> None:
         """Tear down every external-entity track. Called when the climate is removed."""
         for entity_id in list(self._external_tracks):
-            self._unttrack_external_entity(entity_id)
+            self._untrack_external_entity(entity_id)
 
     @callback
     def _handle_external_entity_registry_change(self, event: Event[EventEntityRegistryUpdatedData]) -> None:
         """React to a configured external entity being renamed or removed.
 
         On a rename the state-change track established against the old
-        entity_id is cancelled and re-established under the new id, and
-        neither the running timers nor the state are disturbed. On a removal
-        the tracks are torn down and a control pass re-runs so the fans and
-        the state reflect the reduced configuration. Either way the in-memory
-        id lists and the config entry data (which stores entity_ids) are
-        kept in sync.
+        entity_id is cancelled and re-established under the new id; the
+        in-memory id lists and the config entry data (which stores entity_ids)
+        are kept in sync; neither the running timers nor the state are
+        disturbed.
+
+        On a removal the configuration is left alone: registry removal is
+        not always permanent (re-pairing a device, a crashed integration
+        re-adding, an accidental delete), so the id stays in the in-memory
+        lists and the config entry data, and the tracks stay registered. If
+        the entity returns with the same id, the still-registered state track
+        picks it up again. The state track below sees the state disappear and
+        re-writes the climate so any attribute derived from the reduced
+        inputs (e.g. the percentage) drops off. Running timers and fans are
+        not disturbed: with the last temperature sensor gone the temperature
+        is unknown and the temperature check leaves the fans as they were.
         """
         data = event.data
         action = data.get("action")
@@ -420,18 +430,17 @@ class FanThermostatClimate(RestoreClimate):
         if entry is not None and entry.state is not ConfigEntryState.LOADED:
             return
 
-        new_data = dict(self._config_entry.data)
-        changed = False
-
         if action == "update":
             old_id = data.get("old_entity_id")
             new_id = data.get("entity_id")
             if not old_id or not new_id or old_id == new_id:
                 return
 
-            self._unttrack_external_entity(old_id)
+            self._untrack_external_entity(old_id)
             self._track_external_entity(new_id)
 
+            new_data = dict(self._config_entry.data)
+            changed = False
             for attr, key in self._external_entity_lists():
                 current = getattr(self, attr)
                 if old_id in current:
@@ -441,32 +450,19 @@ class FanThermostatClimate(RestoreClimate):
                     changed = True
             if changed:
                 _LOGGER.debug("External entity %s renamed to %s", old_id, new_id)
+                self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
         else:
             removed_id = data.get("entity_id")
             if not removed_id:
                 return
-
-            self._unttrack_external_entity(removed_id)
-
-            for attr, key in self._external_entity_lists():
-                current = getattr(self, attr)
-                if removed_id in current:
-                    dropped = [entity_id for entity_id in current if entity_id != removed_id]
-                    setattr(self, attr, dropped)
-                    new_data[key] = dropped
-                    changed = True
-            if changed:
-                _LOGGER.debug("External entity %s removed", removed_id)
-
-        if changed:
-            self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-            if action == "remove" and self._ready:
-                # The removal changed which inputs the climate may trust:
-                # re-run a control pass so the state and fans reflect the new
-                # configuration. (Before the readiness gate the startup pass
-                # will do this with the restored settings.)
-                self._control_fans(self._new_trigger_context())
-                self.async_write_ha_state()
+            _LOGGER.debug("External entity %s removed", removed_id)
+            # Nothing to rewrite here: the id stays in the configuration and
+            # the tracks stay registered, so if the entity returns with the
+            # same id the climate picks it up again. The state track below
+            # sees the state disappear and re-writes the climate so any
+            # attribute derived from the reduced inputs (e.g. the percentage)
+            # drops off. Removing the entity never commands fans off: the
+            # reduced configuration is treated as "unknown", not as "off".
 
     def _startup_control_pass(self) -> None:
         """Run the first control pass and write the state."""
@@ -517,9 +513,12 @@ class FanThermostatClimate(RestoreClimate):
             # open: the first pass runs with the restored settings in place.
             return
         entity_id = event.data.get("entity_id")
-        new_state = event.data.get("new_state")
-        if new_state is None:
-            return
+        # A removal event (state gone) is handled below like any other
+        # state change - with the input gone, the reduced configuration is
+        # treated as "unknown": the state is re-written (attributes derived
+        # from it drop off) and no fan commands are issued for temperature
+        # and unknown inputs. The motion stay-on window keeps the fans on
+        # for its configured timeout, as for an unavailable motion sensor.
 
         if entity_id in self._temperature_sensor_ids:
             context = self._new_trigger_context(parent_id=event.context.id)
