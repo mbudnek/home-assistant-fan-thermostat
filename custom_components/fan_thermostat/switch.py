@@ -134,13 +134,13 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
-        """Keep the entity in place when the entity_id is renamed.
+        """Keep this switch in place when its entity_id is renamed.
 
-        The override state, the persisted end time and the armed auto-clear
-        timer all live in the entity itself and the controller keeps the same
-        entity object, so nothing keyed on the entity_id needs re-registering;
-        core re-keys the restore cache. The hook exists to opt the entity out
-        of the remove/re-add path.
+        The hook is the opt-in for the in-place rename path (custom integrations
+        are removed and re-added otherwise), so the armed auto-clear timer and
+        the persisted override end time all persist across a rename; the restore
+        cache is re-keyed by core. Nothing in this entity is keyed on its own
+        entity_id, so there is nothing to re-register here.
         """
         super().async_entity_id_changed(old_entity_id)
 

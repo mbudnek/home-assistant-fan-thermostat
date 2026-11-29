@@ -1685,6 +1685,52 @@ async def test_temperature_sensor_rename_keeps_reacting_and_persists(
     assert climate_state.attributes.get("percentage") is None
 
 
+async def test_temperature_sensor_removal_drops_entity(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Deleting a configured external sensor drops it from lists and entry data.
+
+    The registry removal must remove the sensor from the climate's in-memory
+    lists and the config entry data, and the climate must stop reacting to
+    it.
+    """
+    from custom_components.fan_thermostat.const import DOMAIN
+
+    # Register the external sensor in the registry (as its platform would at
+    # startup), before any state is set.
+    registry = er.async_get(hass)
+    registry.async_get_or_create("sensor", "rest", "bedroom_temp", suggested_object_id="bedroom_temp")
+    await setup_integration(hass, mock_config_entry)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Remove the entity from the registry (as the platform would when the
+    # sensor disappears).
+    registry.async_remove("sensor.bedroom_temp")
+    await hass.async_block_till_done()
+
+    # The sensor is dropped from the config entry data.
+    assert mock_config_entry.data["temperature_sensors"] == []
+
+    # The climate no longer tracks the sensor: a state change on it is inert.
+    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # The in-memory list is dropped as well.
+    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
+    entity = controller.climate
+    assert entity is not None
+    assert entity._temperature_sensor_ids == []
+
+
 async def test_celsius_sensor_converted_to_native(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

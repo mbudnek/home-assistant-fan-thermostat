@@ -172,9 +172,9 @@ class FanThermostatClimate(RestoreClimate):
         # Live state-change and registry-update tracks for the configured
         # external entities (temperature/fan/motion/switch), keyed by the
         # entity_id each track was established for. Re-established on a
-        # registry rename (see _on_external_entity_renamed).
-        self._external_state_tracks: dict[str, Callable[[], None]] = {}
-        self._external_registry_tracks: dict[str, Callable[[], None]] = {}
+        # registry rename and torn down on registry removal (see
+        # _handle_external_entity_registry_change).
+        self._external_tracks: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {}
         # Initial range: the defaults. The runtime range is restored from
         # the restore cache in async_added_to_hass; the defaults are only the
         # initial value used until then (and when there is nothing to restore).
@@ -255,12 +255,13 @@ class FanThermostatClimate(RestoreClimate):
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
-        """Re-key entity-id-dependent bookkeeping when the climate is renamed.
+        """Keep the climate in place when its entity_id is renamed.
 
-        Called in place (no remove/re-add) so the external-entity tracks, the
-        startup grace timer and the armed timers all persist; the restore cache
-        is re-keyed by core. Nothing to re-register here: the hook exists to
-        opt the entity out of the remove/re-add path.
+        The hook is the opt-in for the in-place rename path (custom integrations
+        are removed and re-added otherwise), so the external-entity tracks, the
+        startup grace timer and the armed timers all persist across a rename;
+        the restore cache is re-keyed by core. Nothing in this entity is keyed
+        on its own entity_id, so there is nothing to re-register here.
         """
         super().async_entity_id_changed(old_entity_id)
 
@@ -304,8 +305,8 @@ class FanThermostatClimate(RestoreClimate):
         # Subscribe to the configured external entities (temperature sensors,
         # fan controllers, motion sensors and switches). Each track is kept in
         # a dict so a registry rename can re-establish it under the new id
-        # (see _on_external_entity_renamed). The tracks are torn down on
-        # removal via the registered on_remove callback.
+        # (see _handle_external_entity_registry_change). The tracks are torn
+        # down on removal via the registered on_remove callback.
         self.async_on_remove(self._cancel_external_tracks)
         for entity_id in [
             *self._temperature_sensor_ids,
@@ -363,47 +364,54 @@ class FanThermostatClimate(RestoreClimate):
         controller.add_setting_handler(KEY_MOTION_TIMEOUT, self._handle_motion_timeout_changed)
         controller.add_setting_handler(KEY_TEMPERATURE_OPERATION, self._handle_temperature_operation_changed)
 
+    def _external_entity_lists(self) -> list[tuple[str, str]]:
+        """Return the (attribute, config-entry-data key) pairs of external-entity lists."""
+        return [
+            ("_temperature_sensor_ids", "temperature_sensors"),
+            ("_fan_controller_ids", "fan_controllers"),
+            ("_motion_sensor_ids", "motion_sensors"),
+            ("_switch_ids", "switches"),
+        ]
+
     def _track_external_entity(self, entity_id: str) -> None:
-        """Track an external entity's state changes and its registry rename."""
-        if entity_id in self._external_state_tracks:
+        """Track an external entity's state changes and its registry update/removal."""
+        if entity_id in self._external_tracks:
             return
-        self._external_state_tracks[entity_id] = async_track_state_change_event(
-            self.hass, {entity_id}, self._on_state_changed
+        state_cancel = async_track_state_change_event(self.hass, {entity_id}, self._on_state_changed)
+        registry_cancel = async_track_entity_registry_updated_event(
+            self.hass, {entity_id}, self._handle_external_entity_registry_change
         )
-        self._external_registry_tracks[entity_id] = async_track_entity_registry_updated_event(
-            self.hass, {entity_id}, self._on_external_entity_renamed
-        )
+        self._external_tracks[entity_id] = (state_cancel, registry_cancel)
 
     def _unttrack_external_entity(self, entity_id: str) -> None:
         """Tear the state-change and registry-update tracks for an external entity down."""
-        cancel = self._external_state_tracks.pop(entity_id, None)
-        if cancel is not None:
-            cancel()
-        cancel = self._external_registry_tracks.pop(entity_id, None)
-        if cancel is not None:
+        tracks = self._external_tracks.pop(entity_id, None)
+        if tracks is None:
+            return
+        for cancel in tracks:
             cancel()
 
     def _cancel_external_tracks(self) -> None:
         """Tear down every external-entity track. Called when the climate is removed."""
-        for entity_id in list(self._external_state_tracks):
+        for entity_id in list(self._external_tracks):
             self._unttrack_external_entity(entity_id)
-        self._external_registry_tracks.clear()
 
     @callback
-    def _on_external_entity_renamed(self, event: Event[EventEntityRegistryUpdatedData]) -> None:
-        """React to a configured external entity being renamed in the registry.
+    def _handle_external_entity_registry_change(self, event: Event[EventEntityRegistryUpdatedData]) -> None:
+        """React to a configured external entity being renamed or removed.
 
-        The state-change track was established against the old entity_id, so
-        it is cancelled and re-established under the new id; the in-memory id
-        lists and the config entry data (which stores entity_ids) are kept in
-        sync. The rename must not disturb the running timers or the state.
+        On a rename the state-change track established against the old
+        entity_id is cancelled and re-established under the new id, and
+        neither the running timers nor the state are disturbed. On a removal
+        the tracks are torn down and a control pass re-runs so the fans and
+        the state reflect the reduced configuration. Either way the in-memory
+        id lists and the config entry data (which stores entity_ids) are
+        kept in sync.
         """
         data = event.data
-        if data.get("action") != "update":
-            return
-        old_id = data.get("old_entity_id")
-        new_id = data.get("entity_id")
-        if not old_id or not new_id or old_id == new_id:
+        action = data.get("action")
+        if action not in ("update", "remove"):
+            # "create" and unknown actions carry nothing to react to.
             return
 
         # Ignored while the config entry is being unloaded: the climate is
@@ -412,22 +420,53 @@ class FanThermostatClimate(RestoreClimate):
         if entry is not None and entry.state is not ConfigEntryState.LOADED:
             return
 
-        self._unttrack_external_entity(old_id)
-        self._track_external_entity(new_id)
-
         new_data = dict(self._config_entry.data)
-        for attr, key in (
-            ("_temperature_sensor_ids", "temperature_sensors"),
-            ("_fan_controller_ids", "fan_controllers"),
-            ("_motion_sensor_ids", "motion_sensors"),
-            ("_switch_ids", "switches"),
-        ):
-            current = getattr(self, attr)
-            if old_id in current:
-                renamed = [new_id if entity_id == old_id else entity_id for entity_id in current]
-                setattr(self, attr, renamed)
-                new_data[key] = renamed
-        self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+        changed = False
+
+        if action == "update":
+            old_id = data.get("old_entity_id")
+            new_id = data.get("entity_id")
+            if not old_id or not new_id or old_id == new_id:
+                return
+
+            self._unttrack_external_entity(old_id)
+            self._track_external_entity(new_id)
+
+            for attr, key in self._external_entity_lists():
+                current = getattr(self, attr)
+                if old_id in current:
+                    renamed = [new_id if entity_id == old_id else entity_id for entity_id in current]
+                    setattr(self, attr, renamed)
+                    new_data[key] = renamed
+                    changed = True
+            if changed:
+                _LOGGER.debug("External entity %s renamed to %s", old_id, new_id)
+        else:
+            removed_id = data.get("entity_id")
+            if not removed_id:
+                return
+
+            self._unttrack_external_entity(removed_id)
+
+            for attr, key in self._external_entity_lists():
+                current = getattr(self, attr)
+                if removed_id in current:
+                    dropped = [entity_id for entity_id in current if entity_id != removed_id]
+                    setattr(self, attr, dropped)
+                    new_data[key] = dropped
+                    changed = True
+            if changed:
+                _LOGGER.debug("External entity %s removed", removed_id)
+
+        if changed:
+            self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+            if action == "remove" and self._ready:
+                # The removal changed which inputs the climate may trust:
+                # re-run a control pass so the state and fans reflect the new
+                # configuration. (Before the readiness gate the startup pass
+                # will do this with the restored settings.)
+                self._control_fans(self._new_trigger_context())
+                self.async_write_ha_state()
 
     def _startup_control_pass(self) -> None:
         """Run the first control pass and write the state."""

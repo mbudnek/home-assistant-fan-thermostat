@@ -57,12 +57,12 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
-        """Keep the entity in place when the entity_id is renamed.
+        """Keep this select entity in place when its entity_id is renamed.
 
-        The option lives in the entity itself and the controller keeps the
-        same entity object, so nothing keyed on the entity_id needs
-        re-registering; core re-keys the restore cache. The hook exists to
-        opt the entity out of the remove/re-add path.
+        The hook is the opt-in for the in-place rename path (custom integrations
+        are removed and re-added otherwise). Nothing in this entity is keyed on
+        its own entity_id - the option lives in the entity and the controller
+        holds this object - so there is nothing to re-register here.
         """
         super().async_entity_id_changed(old_entity_id)
 
