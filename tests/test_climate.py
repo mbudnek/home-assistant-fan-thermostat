@@ -1738,6 +1738,80 @@ async def test_temperature_sensor_removal_keeps_configuration(
     assert climate_state.attributes.get("percentage") == 100
 
 
+async def test_disabled_climate_ignores_settings_changes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A disabled climate does not act on settings changes.
+
+    The handlers that the climate registers with the controller must be
+    removed when it is removed: a settings number must not drive the removed
+    entity and command fans.
+    """
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    # Disable the climate at runtime, as the UI would.
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "climate.bedroom_fan_thermostat",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    await hass.async_block_till_done()
+    recorded.clear()
+
+    # Changing a setting must not drive the removed climate.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 30)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 600)
+    await hass.async_block_till_done()
+
+    assert recorded == []
+
+
+async def test_climate_disabled_before_setup_runs_no_startup_pass(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A climate disabled before setup never runs its startup pass or handlers."""
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    # Disable the climate through the entity registry before the entry is
+    # set up, as a user would before a restart.
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "climate",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_climate",
+        suggested_object_id="bedroom_fan_thermostat",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    # No startup control pass: the climate is never added.
+    assert recorded == []
+
+    # Changing a setting must not drive anything either.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 30)
+    await hass.async_block_till_done()
+
+    assert recorded == []
+
+
 async def test_celsius_sensor_converted_to_native(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

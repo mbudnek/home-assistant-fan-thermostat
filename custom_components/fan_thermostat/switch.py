@@ -222,6 +222,11 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
         self._cancel_auto_clear()
         controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
+            # The pending startup callback and the registered handler reference
+            # this entity; they must not keep it alive or act on its behalf
+            # after removal.
+            controller.remove_startup_callback(self._register_override_time_handler)
+            controller.remove_setting_handler(KEY_MANUAL_OVERRIDE_TIME, self._handle_override_time_changed)
             controller.unregister(KEY_SWITCH)
         await super().async_will_remove_from_hass()
 

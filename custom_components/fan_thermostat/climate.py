@@ -105,6 +105,11 @@ class FanThermostatClimate(RestoreClimate):
 
     _attr_name = None
     _attr_translation_key = "fan_thermostat"
+    # The climate is fully push-driven (state-change tracks, timers, service
+    # calls all write state through our own callbacks); it never implements
+    # async_update, so polling would only create a spurious state write every
+    # 60s and a platform timer that outlives the entity.
+    _attr_should_poll = False
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.FAN_ONLY]
     _attr_preset_modes = None
     _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
@@ -954,8 +959,15 @@ class FanThermostatClimate(RestoreClimate):
         self._cancel_retrigger_timer()
         self._cancel_startup_ignore_timer()
         controller = get_controller(self.hass, self._config_entry)
-        if controller is not None and controller.climate is self:
-            controller.climate = None
+        if controller is not None:
+            # Handlers and the pending startup callback reference this entity;
+            # they must not keep it alive or act on its behalf after removal.
+            controller.remove_setting_handler(KEY_RETRIGGER_TIME, self._handle_retrigger_time_changed)
+            controller.remove_setting_handler(KEY_MOTION_TIMEOUT, self._handle_motion_timeout_changed)
+            controller.remove_setting_handler(KEY_TEMPERATURE_OPERATION, self._handle_temperature_operation_changed)
+            controller.remove_startup_callback(self._startup_setup)
+            if controller.climate is self:
+                controller.climate = None
         await super().async_will_remove_from_hass()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:

@@ -142,11 +142,43 @@ class FanThermostatController:
         else:
             self._startup_callbacks.append(callback)
 
+    def remove_startup_callback(self, callback: Callable[[], None]) -> None:
+        """Drop a pending startup callback so it never runs.
+
+        A no-op when the callback is not pending (e.g. it already ran or the
+        gate was never reached). Called when the entity that registered the
+        callback is removed before the readiness gate opens.
+        """
+        try:
+            self._startup_callbacks.remove(callback)
+        except ValueError:
+            pass
+
     def add_setting_handler(self, key: str, handler: Callable[[], None]) -> None:
         """Register a handler to run when the setting for ``key`` changes or is removed."""
         handlers = self._setting_handlers.setdefault(key, [])
         if handler not in handlers:
             handlers.append(handler)
+
+    def remove_setting_handler(self, key: str, handler: Callable[[], None]) -> None:
+        """Remove a handler previously registered for ``key``.
+
+        A no-op when the handler is not registered (e.g. the entity was
+        removed before it registered anything). Called when the entity that
+        registered the handler is removed: the handler must not outlive its
+        owner, or it would keep the entity alive and keep acting on its
+        behalf (and drive fans the user deleted) until the config entry
+        unloads.
+        """
+        handlers = self._setting_handlers.get(key)
+        if handlers is None:
+            return
+        try:
+            handlers.remove(handler)
+        except ValueError:
+            return
+        if not handlers:
+            del self._setting_handlers[key]
 
     def _running_unload_teardown(self) -> bool:
         """Return True while the config entry is being unloaded."""
