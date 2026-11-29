@@ -365,9 +365,9 @@ async def test_manual_override_time_rename_keeps_rearming(
 ) -> None:
     """A registry rename of the override-time number does not break the auto-clear timer.
 
-    The entity registry update removes and re-adds the number entity; the
-    switch must follow the renamed entity and still re-arm the timer on
-    change. The rename itself must not clear the pending timer.
+    The entity registry update renames the number entity in place; the
+    switch must still re-arm the timer on change. The rename itself must
+    not clear the pending timer.
     """
     await setup_integration(hass, mock_config_entry)
     await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)

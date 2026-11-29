@@ -3,7 +3,7 @@
 from homeassistant.components.number import NumberMode, RestoreNumber
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -65,6 +65,13 @@ class FanThermostatNumberEntity(RestoreNumber):
     in the config entry. The entity registers with the shared controller as it
     is added so the climate entity can coordinate timers and the first control
     pass around the current configured value.
+
+    Genuine value changes and genuine removals are pushed to the controller,
+    which forwards them to the registered handlers (the climate re-arms its
+    timers and re-runs a control pass; the switch re-arms its auto-clear
+    timer). Pushing from the entity is the single source of truth for "the
+    value genuinely changed" - a state-change track fires for removals and
+    re-adds too.
     """
 
     _attr_mode = NumberMode.BOX
@@ -116,6 +123,17 @@ class FanThermostatNumberEntity(RestoreNumber):
         """Return the state attributes."""
         return {"key": self._key}
 
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep the entity in place when the entity_id is renamed.
+
+        The value lives in the entity itself and the controller keeps the same
+        entity object, so nothing keyed on the entity_id needs re-registering;
+        core re-keys the restore cache. The hook exists to opt the entity out
+        of the remove/re-add path.
+        """
+        super().async_entity_id_changed(old_entity_id)
+
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
@@ -144,12 +162,25 @@ class FanThermostatNumberEntity(RestoreNumber):
                 f"Value {value} for {self._key} out of range [{self._min_value}, {self._max_value}]"
             )
 
-        self._attr_native_value = int(value)
+        new_value = int(value)
+        if new_value == self._attr_native_value:
+            # Not a genuine change: nothing to notify.
+            return
+
+        self._attr_native_value = new_value
         self.async_write_ha_state()
+
+        controller = get_controller(self.hass, self._config_entry)
+        if controller is not None:
+            controller.notify_setting_changed(self._key)
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass."""
         controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.unregister(self._key)
+            # Run the registered handlers once so the settings fall back to
+            # their configured defaults (they read back as missing). Ignored
+            # during config entry unload - the persisted state survives.
+            controller.notify_setting_removed(self._key)
         await super().async_will_remove_from_hass()

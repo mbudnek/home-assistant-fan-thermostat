@@ -1589,8 +1589,8 @@ async def test_motion_timeout_rename_keeps_reacting(
 ) -> None:
     """A registry rename of the motion timeout number does not break the stay-on window.
 
-    The entity registry update removes and re-adds the number entity; the
-    climate must follow the renamed entity and still react to its changes.
+    The entity registry update renames the number entity in place; the
+    climate must still react to its changes.
     """
     await setup_integration(hass, mock_config_entry)
     await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
@@ -1632,6 +1632,53 @@ async def test_motion_timeout_rename_keeps_reacting(
 
     # The new 600s window elapses: the fan turns off.
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_temperature_sensor_rename_keeps_reacting_and_persists(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A registry rename of an external temperature sensor re-keys the track and persists.
+
+    The registry update renames the external sensor in place; the climate must
+    keep reacting to the renamed entity (via a track keyed on the new id) and
+    persist the new entity_id to the config entry data.
+    """
+    # Register the external sensor in the registry (as its platform would at
+    # startup), before any state is set.
+    registry = er.async_get(hass)
+    registry.async_get_or_create("sensor", "rest", "bedroom_temp", suggested_object_id="bedroom_temp")
+    await setup_integration(hass, mock_config_entry)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Rename the entity via the entity registry (as the UI would).
+    registry.async_update_entity(
+        "sensor.bedroom_temp",
+        new_entity_id="sensor.bedroom_temp_renamed",
+    )
+    await hass.async_block_till_done()
+
+    # The rename is persisted to the config entry data.
+    assert mock_config_entry.data["temperature_sensors"] == ["sensor.bedroom_temp_renamed"]
+
+    # The renamed entity drives the climate: the re-keyed track reacts.
+    hass.states.async_set("sensor.bedroom_temp_renamed", "72.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # A state change on the old entity_id no longer drives the climate.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
     await hass.async_block_till_done()
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
     assert climate_state is not None

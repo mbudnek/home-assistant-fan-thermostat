@@ -2,7 +2,7 @@
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -36,6 +36,12 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
     state), not in the config entry. The entity registers with the shared
     controller as it is added so the climate entity can coordinate on the
     configured operation.
+
+    Genuine option changes and genuine removals are pushed to the controller,
+    which forwards them to the registered handlers (the climate re-runs a
+    control pass). Pushing from the entity is the single source of truth for
+    "the option genuinely changed" - a state-change track fires for removals
+    and re-adds too.
     """
 
     _attr_has_entity_name = True
@@ -48,6 +54,17 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
         self._attr_unique_id = f"{config_entry.unique_id}_temperature_operation"
         self._attr_device_info = get_device_info(config_entry, config_entry.data.get("name", "Fan Thermostat"))
         self._attr_current_option = "max"
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Keep the entity in place when the entity_id is renamed.
+
+        The option lives in the entity itself and the controller keeps the
+        same entity object, so nothing keyed on the entity_id needs
+        re-registering; core re-keys the restore cache. The hook exists to
+        opt the entity out of the remove/re-add path.
+        """
+        super().async_entity_id_changed(old_entity_id)
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
@@ -77,12 +94,24 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
                 f"(expected one of: {', '.join(TEMPERATURE_OPERATION_OPTIONS)})"
             )
 
+        if option == self._attr_current_option:
+            # Not a genuine change: nothing to notify.
+            return
+
         self._attr_current_option = option
         self.async_write_ha_state()
+
+        controller = get_controller(self.hass, self._config_entry)
+        if controller is not None:
+            controller.notify_setting_changed(KEY_TEMPERATURE_OPERATION)
 
     async def async_will_remove_from_hass(self) -> None:
         """When entity will be removed from hass."""
         controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.unregister(KEY_TEMPERATURE_OPERATION)
+            # Run the registered handlers once so the setting falls back to
+            # its configured default (it reads back as missing). Ignored
+            # during config entry unload - the persisted state survives.
+            controller.notify_setting_removed(KEY_TEMPERATURE_OPERATION)
         await super().async_will_remove_from_hass()
