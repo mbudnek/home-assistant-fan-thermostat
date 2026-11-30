@@ -1,0 +1,71 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
+      "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
+    },
+    "error": {
+      "name_required": "Please enter a name.",
+      "no_fan_or_switch": "At least one fan controller or switch is required.",
+      "no_temp_sensors": "At least one temperature sensor is required."
+    },
+    "step": {
+      "reconfigure": {
+        "data": {
+          "fan_controllers": "[%key:component::fan_thermostat::config::step::user::data::fan_controllers%]",
+          "motion_sensors": "[%key:component::fan_thermostat::config::step::user::data::motion_sensors%]",
+          "switches": "[%key:component::fan_thermostat::config::step::user::data::switches%]",
+          "temperature_sensors": "[%key:component::fan_thermostat::config::step::user::data::temperature_sensors%]"
+        },
+        "data_description": {
+          "fan_controllers": "[%key:component::fan_thermostat::config::step::user::data_description::fan_controllers%]",
+          "motion_sensors": "[%key:component::fan_thermostat::config::step::user::data_description::motion_sensors%]",
+          "switches": "[%key:component::fan_thermostat::config::step::user::data_description::switches%]",
+          "temperature_sensors": "[%key:component::fan_thermostat::config::step::user::data_description::temperature_sensors%]"
+        },
+        "description": "Update the devices used by {name}. The thermostat will be reloaded with the new configuration.",
+        "title": "Reconfigure Fan Thermostat"
+      },
+      "user": {
+        "data": {
+          "fan_controllers": "Fan Controllers (optional)",
+          "name": "[%key:common::config_flow::data::name%]",
+          "motion_sensors": "Motion Sensors (optional)",
+          "switches": "Switches (optional)",
+          "temperature_sensors": "Temperature Sensors"
+        },
+        "data_description": {
+          "fan_controllers": "Select one or more fan controllers, or leave empty to use only switches",
+          "name": "Name for this thermostat instance",
+          "motion_sensors": "Select motion sensors to enable motion-based control",
+          "switches": "Select on/off switches to control",
+          "temperature_sensors": "Select one or more temperature sensors"
+        },
+        "title": "Add Fan Thermostat"
+      }
+    }
+  },
+  "entity": {
+    "number": {
+      "manual_override_time": {
+        "name": "Manual Override Time"
+      },
+      "motion_timeout": {
+        "name": "Motion Timeout"
+      },
+      "retrigger_time": {
+        "name": "Retrigger Time"
+      }
+    },
+    "select": {
+      "temperature_operation": {
+        "name": "Temperature Operation"
+      }
+    },
+    "switch": {
+      "manual_override": {
+        "name": "Manual Override"
+      }
+    }
+  }
+}
