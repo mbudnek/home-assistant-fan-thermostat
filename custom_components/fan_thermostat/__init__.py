@@ -24,7 +24,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: FanThermostatConfigEntry) -> bool:
     """Set up Fan Thermostat from a config entry."""
     hass.data.setdefault(DOMAIN, {})
-    controller = FanThermostatController(entry, expected_keys(entry))
+    controller = FanThermostatController(hass, entry, expected_keys(entry))
     hass.data[DOMAIN][entry.entry_id] = controller
     # A disabled entity is never added (no async_added_to_hass), so it cannot
     # gate the first control pass. Mark the disabled keys ready from the

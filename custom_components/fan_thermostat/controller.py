@@ -1,12 +1,13 @@
 """Shared runtime state for a Fan Thermostat config entry."""
 
+import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -15,6 +16,8 @@ from .const import DOMAIN
 if TYPE_CHECKING:
     from .climate import FanThermostatClimate
     from .switch import FanThermostatManualOverride
+
+_LOGGER = logging.getLogger(__name__)
 
 # Keys of the entities that coordinate startup readiness. The switch and
 # the three number settings are always expected; the temperature operation
@@ -72,10 +75,19 @@ class FanThermostatController:
 
     Startup callbacks queue on the controller and fire once every expected
     key is ready - the climate registers its first-pass callback here.
+
+    Settings entities (numbers and the temperature operation select) push
+    genuine value changes and genuine removals to the handlers registered
+    via :meth:`add_setting_handler` - the climate re-arms its timers and the
+    switch re-arms its auto-clear timer from those notifications. The
+    settings entities notify instead of being tracked: the entity that owns
+    the value is the only one that knows when the value genuinely changed
+    (a state-change track can also fire for removal and re-add events).
     """
 
-    def __init__(self, config_entry: ConfigEntry, expected: list[str]) -> None:
+    def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry, expected: list[str]) -> None:
         """Initialize the controller."""
+        self.hass = hass
         self.config_entry = config_entry
         self.climate: FanThermostatClimate | None = None
         self._expected = set(expected)
@@ -83,6 +95,7 @@ class FanThermostatController:
         self._entities: dict[str, NumberEntity | SelectEntity | SwitchEntity] = {}
         self._startup_callbacks: list[Callable[[], None]] = []
         self._gate_open = False
+        self._setting_handlers: dict[str, list[Callable[[], None]]] = {}
 
     def mark_disabled_entities_ready(self, registry: er.EntityRegistry) -> None:
         """Mark disabled entities ready from the registry.
@@ -128,6 +141,73 @@ class FanThermostatController:
             callback()
         else:
             self._startup_callbacks.append(callback)
+
+    def remove_startup_callback(self, callback: Callable[[], None]) -> None:
+        """Drop a pending startup callback so it never runs.
+
+        A no-op when the callback is not pending (e.g. it already ran or the
+        gate was never reached). Called when the entity that registered the
+        callback is removed before the readiness gate opens.
+        """
+        try:
+            self._startup_callbacks.remove(callback)
+        except ValueError:
+            pass
+
+    def add_setting_handler(self, key: str, handler: Callable[[], None]) -> None:
+        """Register a handler to run when the setting for ``key`` changes or is removed."""
+        handlers = self._setting_handlers.setdefault(key, [])
+        if handler not in handlers:
+            handlers.append(handler)
+
+    def remove_setting_handler(self, key: str, handler: Callable[[], None]) -> None:
+        """Remove a handler previously registered for ``key``.
+
+        A no-op when the handler is not registered (e.g. the entity was
+        removed before it registered anything). Called when the entity that
+        registered the handler is removed: the handler must not outlive its
+        owner, or it would keep the entity alive and keep acting on its
+        behalf (and drive fans the user deleted) until the config entry
+        unloads.
+        """
+        handlers = self._setting_handlers.get(key)
+        if handlers is None:
+            return
+        try:
+            handlers.remove(handler)
+        except ValueError:
+            return
+        if not handlers:
+            del self._setting_handlers[key]
+
+    def _running_unload_teardown(self) -> bool:
+        """Return True while the config entry is being unloaded."""
+        entry = self.hass.config_entries.async_get_entry(self.config_entry.entry_id)
+        return entry is not None and entry.state is not ConfigEntryState.LOADED
+
+    def _dispatch_setting_handlers(self, key: str) -> None:
+        """Run the handlers registered for a key, logging failures."""
+        for handler in list(self._setting_handlers.get(key, ())):
+            try:
+                handler()
+            except Exception:  # noqa: BLE001 - log and continue
+                _LOGGER.exception("Error in settings handler for %s", key)
+
+    def notify_setting_changed(self, key: str) -> None:
+        """Fire the handlers for a genuine value change of the setting."""
+        self._dispatch_setting_handlers(key)
+
+    def notify_setting_removed(self, key: str) -> None:
+        """Fire the handlers for a genuine removal of the setting's entity.
+
+        A removed entity holds no state, so the handlers must run once so the
+        settings fall back to their configured defaults. During config entry
+        unload this is ignored: the persisted state must survive the unload
+        for the next restart.
+        """
+        if self._running_unload_teardown():
+            return
+        self._dispatch_setting_handlers(key)
 
     def entity_handle(self, key: str) -> NumberEntity | SelectEntity | SwitchEntity | None:
         """Return the registered entity for a key, if any."""

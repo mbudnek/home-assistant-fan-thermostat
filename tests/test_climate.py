@@ -1583,6 +1583,235 @@ async def test_runtime_removal_of_motion_timeout_cancels_armed_timer(
     assert climate_state.attributes.get("percentage") is None
 
 
+async def test_motion_timeout_rename_keeps_reacting(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A registry rename of the motion timeout number does not break the stay-on window.
+
+    The entity registry update renames the number entity in place; the
+    climate must still react to its changes.
+    """
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 300)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Motion stops: the 300s stay-on window starts.
+    hass.states.async_set("binary_sensor.bedroom_motion", "inactive", {"device_class": "motion"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Rename the entity via the entity registry (as the UI would).
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "number.bedroom_fan_thermostat_motion_timeout",
+        new_entity_id="number.bedroom_fan_thermostat_motion_timeout_renamed",
+    )
+    await hass.async_block_till_done()
+
+    # The removal and re-add events must not cancel or disturb the armed window.
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Re-configure the renamed entity: the armed timer is re-armed with the new value.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout_renamed", 600)
+
+    # Just past the old 300s mark the window is still pending.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # The new 600s window elapses: the fan turns off.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=601))
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_temperature_sensor_rename_keeps_reacting_and_persists(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A registry rename of an external temperature sensor re-keys the track and persists.
+
+    The registry update renames the external sensor in place; the climate must
+    keep reacting to the renamed entity (via a track keyed on the new id) and
+    persist the new entity_id to the config entry data.
+    """
+    # Register the external sensor in the registry (as its platform would at
+    # startup), before any state is set.
+    registry = er.async_get(hass)
+    registry.async_get_or_create("sensor", "rest", "bedroom_temp", suggested_object_id="bedroom_temp")
+    await setup_integration(hass, mock_config_entry)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Rename the entity via the entity registry (as the UI would).
+    registry.async_update_entity(
+        "sensor.bedroom_temp",
+        new_entity_id="sensor.bedroom_temp_renamed",
+    )
+    await hass.async_block_till_done()
+
+    # The rename is persisted to the config entry data.
+    assert mock_config_entry.data["temperature_sensors"] == ["sensor.bedroom_temp_renamed"]
+
+    # The renamed entity drives the climate: the re-keyed track reacts.
+    hass.states.async_set("sensor.bedroom_temp_renamed", "72.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # A state change on the old entity_id no longer drives the climate.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+
+async def test_temperature_sensor_removal_keeps_configuration(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Deleting a configured external sensor keeps the configuration.
+
+    Registry removal is not always permanent (re-pairing a device, a crashed
+    integration re-adding, an accidental delete), so the id stays in the
+    in-memory lists and the config entry data, and the state track stays
+    registered. The stale percentage attribute is cleared by re-writing the
+    state, and the entity is picked up again if it comes back.
+    """
+    from custom_components.fan_thermostat.const import DOMAIN
+
+    # Register the external sensor in the registry (as its platform would at
+    # startup), before any state is set.
+    registry = er.async_get(hass)
+    registry.async_get_or_create("sensor", "rest", "bedroom_temp", suggested_object_id="bedroom_temp")
+    await setup_integration(hass, mock_config_entry)
+
+    # Heat above the high setpoint: the fan is on.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+    # Remove the entity from the registry (as the platform would when the
+    # sensor disappears). The owning platform removes the state too.
+    registry.async_remove("sensor.bedroom_temp")
+    hass.states.async_remove("sensor.bedroom_temp")
+    await hass.async_block_till_done()
+
+    # The id stays in the config entry data and the in-memory list.
+    assert mock_config_entry.data["temperature_sensors"] == ["sensor.bedroom_temp"]
+    controller = hass.data[DOMAIN][mock_config_entry.entry_id]
+    entity = controller.climate
+    assert entity is not None
+    assert entity._temperature_sensor_ids == ["sensor.bedroom_temp"]
+
+    # The stale percentage attribute is cleared by re-writing the state.
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") is None
+
+    # If the entity returns (same id, as a re-paired device would), the
+    # still-registered state track picks it up again.
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.attributes.get("percentage") == 100
+
+
+async def test_disabled_climate_ignores_settings_changes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A disabled climate does not act on settings changes.
+
+    The handlers that the climate registers with the controller must be
+    removed when it is removed: a settings number must not drive the removed
+    entity and command fans.
+    """
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    # Disable the climate at runtime, as the UI would.
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "climate.bedroom_fan_thermostat",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    await hass.async_block_till_done()
+    recorded.clear()
+
+    # Changing a setting must not drive the removed climate.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 30)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_motion_timeout", 600)
+    await hass.async_block_till_done()
+
+    assert recorded == []
+
+
+async def test_climate_disabled_before_setup_runs_no_startup_pass(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A climate disabled before setup never runs its startup pass or handlers."""
+    recorded = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        recorded.append(("set_percentage", call.data.get("entity_id"), call.data.get("percentage")))
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    # Disable the climate through the entity registry before the entry is
+    # set up, as a user would before a restart.
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "climate",
+        DOMAIN,
+        f"{mock_config_entry.unique_id}_climate",
+        suggested_object_id="bedroom_fan_thermostat",
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await setup_integration(hass, mock_config_entry)
+
+    # No startup control pass: the climate is never added.
+    assert recorded == []
+
+    # Changing a setting must not drive anything either.
+    await set_number_value(hass, "number.bedroom_fan_thermostat_retrigger_time", 30)
+    await hass.async_block_till_done()
+
+    assert recorded == []
+
+
 async def test_celsius_sensor_converted_to_native(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
