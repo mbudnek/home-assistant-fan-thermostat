@@ -257,3 +257,204 @@ async def test_name_is_stripped(
     assert result2["type"] is FlowResultType.CREATE_ENTRY
     assert result2["title"] == "Padded Name"
     assert result2["data"]["name"] == "Padded Name"
+
+
+def _reconfigure_entry() -> MockConfigEntry:
+    """Create a mock config entry for reconfigure flow tests."""
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="Bedroom Fan Thermostat",
+        data={
+            "name": "Bedroom Fan Thermostat",
+            "temperature_sensors": ["sensor.bedroom_temp"],
+            "fan_controllers": ["fan.bedroom_fan"],
+            "motion_sensors": ["binary_sensor.bedroom_motion"],
+            "switches": [],
+        },
+        unique_id="bedroom_fan_thermostat",
+    )
+
+
+async def _start_reconfigure_flow(hass: HomeAssistant, entry: MockConfigEntry) -> ConfigFlowResult:
+    """Start a reconfigure flow for the given entry."""
+    return await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
+    )
+
+
+def _suggested_values(result: ConfigFlowResult) -> dict:
+    """Return the suggested values of the device fields of a reconfigure form."""
+    schema = result["data_schema"]
+    assert schema is not None
+    return {str(key): (key.description or {}).get("suggested_value") for key in schema.schema}
+
+
+async def test_reconfigure_form_prefills_current_values(
+    hass: HomeAssistant,
+) -> None:
+    """Test that the reconfigure form shows the current device lists."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    assert _suggested_values(result) == {
+        "temperature_sensors": ["sensor.bedroom_temp"],
+        "fan_controllers": ["fan.bedroom_fan"],
+        "motion_sensors": ["binary_sensor.bedroom_motion"],
+        "switches": [],
+    }
+
+
+async def test_reconfigure_updates_entry_and_reloads(
+    hass: HomeAssistant,
+) -> None:
+    """Test that reconfiguring updates the device lists while keeping the name."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+    assert result["step_id"] == "reconfigure"
+
+    result2 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "temperature_sensors": ["sensor.living_room_temp"],
+            "fan_controllers": [],
+            "motion_sensors": [],
+            "switches": ["switch.living_room_switch"],
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.ABORT
+    assert result2["reason"] == "reconfigure_successful"
+
+    # The device lists are replaced; the name (and title/unique ID) are kept.
+    assert entry.data == {
+        "name": "Bedroom Fan Thermostat",
+        "temperature_sensors": ["sensor.living_room_temp"],
+        "fan_controllers": [],
+        "motion_sensors": [],
+        "switches": ["switch.living_room_switch"],
+    }
+    assert entry.title == "Bedroom Fan Thermostat"
+    assert entry.unique_id == "bedroom_fan_thermostat"
+
+
+async def test_reconfigure_keeps_name_and_unique_id(
+    hass: HomeAssistant,
+) -> None:
+    """Test that the name is not part of the reconfigure form."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+
+    assert result["type"] is FlowResultType.FORM
+    assert "name" not in _suggested_values(result)
+
+
+async def test_reconfigure_no_temp_sensors_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test that missing temperature sensors produces an error."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+
+    result2 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "temperature_sensors": [],
+            "fan_controllers": ["fan.bedroom_fan"],
+            "motion_sensors": ["binary_sensor.bedroom_motion"],
+            "switches": [],
+        },
+    )
+
+    assert result2["type"] is FlowResultType.FORM
+    assert result2["errors"] is not None
+    assert result2["errors"]["base"] == "no_temp_sensors"
+
+
+async def test_reconfigure_no_fan_or_switch_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test that missing fan controllers and switches produces an error."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+
+    result2 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "temperature_sensors": ["sensor.bedroom_temp"],
+            "fan_controllers": [],
+            "motion_sensors": [],
+            "switches": [],
+        },
+    )
+
+    assert result2["type"] is FlowResultType.FORM
+    assert result2["errors"] is not None
+    assert result2["errors"]["base"] == "no_fan_or_switch"
+
+
+async def test_reconfigure_identical_lists_skip_reload(
+    hass: HomeAssistant,
+) -> None:
+    """Test that an unchanged reconfiguration does not schedule a reload."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+    assert result["step_id"] == "reconfigure"
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as mock_schedule:
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "temperature_sensors": ["sensor.bedroom_temp"],
+                "fan_controllers": ["fan.bedroom_fan"],
+                "motion_sensors": ["binary_sensor.bedroom_motion"],
+                "switches": [],
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.ABORT
+    assert result2["reason"] == "reconfigure_successful"
+    mock_schedule.assert_not_called()
+
+
+async def test_reconfigure_changed_lists_schedule_reload(
+    hass: HomeAssistant,
+) -> None:
+    """Test that a changed reconfiguration schedules a reload."""
+    entry = _reconfigure_entry()
+    entry.add_to_hass(hass)
+
+    result = await _start_reconfigure_flow(hass, entry)
+    assert result["step_id"] == "reconfigure"
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as mock_schedule:
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "temperature_sensors": ["sensor.bedroom_temp"],
+                "fan_controllers": [],
+                "motion_sensors": [],
+                "switches": ["switch.bedroom_switch"],
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.ABORT
+    assert result2["reason"] == "reconfigure_successful"
+    mock_schedule.assert_called_once_with(entry.entry_id)

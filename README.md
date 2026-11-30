@@ -43,6 +43,10 @@ You'll need to configure:
 - **Motion Sensors** (optional): Motion sensors to gate fan operation
 - **Switches** (optional): On/off switches to control alongside fans
 
+### Reconfiguring Devices
+
+To change the temperature sensors, fan controllers, motion sensors, or switches after initial creation, go to **Settings → Devices & services**, select the Fan Thermostat integration, open the three-dot menu next to the entry you want to update, and choose **Reconfigure**. The form is pre-filled with the current devices; submitting it reloads the thermostat with the new configuration. The name (and the device identifier derived from it) is not editable here.
+
 ### Temperature Setpoints
 
 Unlike the original Hubitat app which used a single setpoint with a "Temperature Step", this integration uses dual cooling setpoints:
