@@ -31,6 +31,15 @@ A Home Assistant custom component that controls ceiling fans based on temperatur
 2. Copy the `custom_components/fan_thermostat` folder to your Home Assistant's `custom_components` directory
 3. Restart Home Assistant
 
+## Removing the Integration
+
+This integration follows standard integration removal. No extra steps are required:
+
+1. Go to **Settings → Devices & services → Integrations**, search for "Fan Thermostat", and select it
+2. Click the three-dot menu and select **Delete** (or use the "Remove" button)
+
+Deleting the integration removes its config entry, devices and entities. To fully uninstall the integration files, remove the `custom_components/fan_thermostat` folder and restart Home Assistant.
+
 ## Configuration
 
 After installation, go to **Settings → Devices & Services → Add Integration** and search for "Fan Thermostat".

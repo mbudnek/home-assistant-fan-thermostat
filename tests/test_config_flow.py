@@ -44,6 +44,11 @@ async def test_full_flow(
     assert result2["data"]["fan_controllers"] == ["fan.test_fan"]
     assert result2["data"]["motion_sensors"] == ["binary_sensor.test_motion"]
 
+    # The created entry's unique ID is derived from the name
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "Test Fan Thermostat"
+
     # Verify setup_entry was called
     assert mock_setup.call_count == 1
 
@@ -76,6 +81,11 @@ async def test_full_flow_with_switches(
 
     assert result2["type"] is FlowResultType.CREATE_ENTRY
     assert result2["data"]["switches"] == ["switch.test_switch"]
+
+    # The created entry's unique ID is derived from the name
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "Switch Only Thermostat"
 
 
 async def test_full_flow_default_values(
@@ -110,6 +120,11 @@ async def test_full_flow_default_values(
         await hass.async_block_till_done()
 
     assert result2["type"] is FlowResultType.CREATE_ENTRY
+
+    # The created entry's unique ID is derived from the name
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "Default Values Thermostat"
 
 
 async def test_duplicate_name_abort(
@@ -155,7 +170,7 @@ async def test_duplicate_name_abort(
 async def test_no_temp_sensors_error(
     hass: HomeAssistant,
 ) -> None:
-    """Test that missing temperature sensors produces an error."""
+    """Test that missing temperature sensors produces an error and can be recovered."""
     result: ConfigFlowResult = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": config_entries.SOURCE_USER},
@@ -175,6 +190,28 @@ async def test_no_temp_sensors_error(
     assert result2["type"] is FlowResultType.FORM
     assert result2["errors"] is not None
     assert result2["errors"]["base"] == "no_temp_sensors"
+
+    # The user fixes the cause and finishes the flow
+    with patch(
+        "custom_components.fan_thermostat.climate.async_setup_entry",
+        return_value=True,
+    ):
+        result3 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "name": "No Temp Sensors",
+                "temperature_sensors": ["sensor.test_temp"],
+                "fan_controllers": ["fan.test_fan"],
+                "motion_sensors": [],
+                "switches": [],
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result3["type"] is FlowResultType.CREATE_ENTRY
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "No Temp Sensors"
 
 
 async def test_no_fan_or_switch_error(
@@ -201,6 +238,28 @@ async def test_no_fan_or_switch_error(
     assert result2["errors"] is not None
     assert result2["errors"]["base"] == "no_fan_or_switch"
 
+    # The user fixes the cause and finishes the flow
+    with patch(
+        "custom_components.fan_thermostat.climate.async_setup_entry",
+        return_value=True,
+    ):
+        result3 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "name": "No Fan Or Switch",
+                "temperature_sensors": ["sensor.test_temp"],
+                "fan_controllers": ["fan.test_fan"],
+                "motion_sensors": [],
+                "switches": [],
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result3["type"] is FlowResultType.CREATE_ENTRY
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "No Fan Or Switch"
+
 
 async def test_empty_name_error(
     hass: HomeAssistant,
@@ -226,6 +285,28 @@ async def test_empty_name_error(
     assert result2["type"] is FlowResultType.FORM
     assert result2["errors"] is not None
     assert result2["errors"]["name"] == "name_required"
+
+    # The user fixes the cause and finishes the flow
+    with patch(
+        "custom_components.fan_thermostat.climate.async_setup_entry",
+        return_value=True,
+    ):
+        result3 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "name": "Fixed Name",
+                "temperature_sensors": ["sensor.test_temp"],
+                "fan_controllers": ["fan.test_fan"],
+                "motion_sensors": [],
+                "switches": [],
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result3["type"] is FlowResultType.CREATE_ENTRY
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].unique_id == "Fixed Name"
 
 
 async def test_name_is_stripped(
@@ -381,6 +462,21 @@ async def test_reconfigure_no_temp_sensors_error(
     assert result2["errors"] is not None
     assert result2["errors"]["base"] == "no_temp_sensors"
 
+    # The user fixes the cause and finishes the flow
+    result3 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "temperature_sensors": ["sensor.bedroom_temp"],
+            "fan_controllers": ["fan.bedroom_fan"],
+            "motion_sensors": ["binary_sensor.bedroom_motion"],
+            "switches": [],
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert result3["type"] is FlowResultType.ABORT
+    assert result3["reason"] == "reconfigure_successful"
+
 
 async def test_reconfigure_no_fan_or_switch_error(
     hass: HomeAssistant,
@@ -404,6 +500,22 @@ async def test_reconfigure_no_fan_or_switch_error(
     assert result2["type"] is FlowResultType.FORM
     assert result2["errors"] is not None
     assert result2["errors"]["base"] == "no_fan_or_switch"
+
+    # The user fixes the cause and finishes the flow (identical lists,
+    # so the abort does not schedule a reload)
+    result3 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "temperature_sensors": ["sensor.bedroom_temp"],
+            "fan_controllers": ["fan.bedroom_fan"],
+            "motion_sensors": ["binary_sensor.bedroom_motion"],
+            "switches": [],
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert result3["type"] is FlowResultType.ABORT
+    assert result3["reason"] == "reconfigure_successful"
 
 
 async def test_reconfigure_identical_lists_skip_reload(

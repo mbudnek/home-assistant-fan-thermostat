@@ -97,6 +97,9 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
 
     _attr_has_entity_name = True
     _attr_translation_key = "manual_override"
+    # Fully push-driven (pushes changed state via async_write_ha_state and the
+    # controller); nothing to poll.
+    _attr_should_poll = False
 
     def __init__(
         self,

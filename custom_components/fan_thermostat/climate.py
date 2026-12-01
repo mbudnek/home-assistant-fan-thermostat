@@ -104,6 +104,7 @@ class FanThermostatClimate(RestoreClimate):
     """
 
     _attr_name = None
+    _attr_has_entity_name = True
     _attr_translation_key = "fan_thermostat"
     # The climate is fully push-driven (state-change tracks, timers, service
     # calls all write state through our own callbacks); it never implements

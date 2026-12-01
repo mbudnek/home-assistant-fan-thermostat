@@ -2,6 +2,7 @@
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -47,6 +48,8 @@ class FanThermostatTemperatureOperation(SelectEntity, RestoreEntity):
     _attr_has_entity_name = True
     _attr_translation_key = "temperature_operation"
     _attr_options = TEMPERATURE_OPERATION_OPTIONS
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialize the temperature operation select."""
