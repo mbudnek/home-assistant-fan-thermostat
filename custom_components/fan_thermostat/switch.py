@@ -244,9 +244,11 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
     def enter(self, context: Context | None = None) -> None:
         """Enter manual override: record the override and arm the auto-clear timer.
 
-        ``context``, when given, is attached to the state write before it is
-        written, so the Activity details trace links the triggering event
-        (e.g. an external change) to the visible override transition.
+        ``context``, when given, is the context of the event that caused the
+        override (e.g. an external fan/switch change). It is attached to the
+        state write before it is written, so the Activity details trace
+        renders the visible override transition as caused by that event -
+        keeping the same provenance (context id) as the originating change.
         """
         if self._is_on:
             return

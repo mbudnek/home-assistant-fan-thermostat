@@ -471,9 +471,8 @@ class FanThermostatClimate(RestoreClimate):
             # reduced configuration is treated as "unknown", not as "off".
 
     def _startup_control_pass(self) -> None:
-        """Run the first control pass and write the state."""
+        """Run the first control pass; the pass writes the thermostat state."""
         self._control_fans(self._new_trigger_context())
-        self.async_write_ha_state()
 
     def _handle_retrigger_time_changed(self) -> None:
         """Re-arm the retrigger window after the retrigger time changed."""
@@ -485,7 +484,6 @@ class FanThermostatClimate(RestoreClimate):
                     self.hass, self._retrigger_time, self._handle_retrigger_elapsed
                 )
         self._control_fans(context)
-        self.async_write_ha_state()
 
     def _handle_motion_timeout_changed(self) -> None:
         """Re-arm the motion stay-on window after the motion timeout changed."""
@@ -503,13 +501,11 @@ class FanThermostatClimate(RestoreClimate):
                 self._handle_motion_timeout_elapsed,
             )
         self._control_fans(context)
-        self.async_write_ha_state()
 
     def _handle_temperature_operation_changed(self) -> None:
         """Re-run a control pass after the temperature operation changed."""
         context = self._new_trigger_context()
         self._control_fans(context)
-        self.async_write_ha_state()
 
     @callback
     def _on_state_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -529,7 +525,6 @@ class FanThermostatClimate(RestoreClimate):
         if entity_id in self._temperature_sensor_ids:
             context = self._new_trigger_context(parent_id=event.context.id)
             self._control_fans(context)
-            self.async_write_ha_state()
             return
 
         if entity_id in self._motion_sensor_ids:
@@ -550,7 +545,6 @@ class FanThermostatClimate(RestoreClimate):
                 self._cancel_motion_timer()
             context = self._new_trigger_context(parent_id=event.context.id)
             self._control_fans(context)
-            self.async_write_ha_state()
             return
 
         if entity_id in self._fan_controller_ids or entity_id in self._switch_ids:
@@ -640,14 +634,12 @@ class FanThermostatClimate(RestoreClimate):
         """Motion has been inactive for the configured timeout."""
         self._motion_cancel = None
         self._control_fans(self._new_trigger_context())
-        self.async_write_ha_state()
 
     @callback
     def _handle_retrigger_elapsed(self, _time: datetime) -> None:
         """Retrigger window elapsed: fans may turn back on if motion and temperature warrant."""
         self._retrigger_cancel = None
         self._control_fans(self._new_trigger_context())
-        self.async_write_ha_state()
 
     def _control_fans(self, context: Context) -> None:
         """Control the fans based on temperature, motion, and settings.
@@ -656,6 +648,13 @@ class FanThermostatClimate(RestoreClimate):
         passed to every service call the pass issues and set on this
         entity, so the Activity details trace can link the originating
         sensor (or the caller) to the fan/switch changes.
+
+        The thermostat's state is written at the TOP of the pass, before
+        any guard or command: the write is a pure function of current state
+        (the desired percentage is not derived from the fan commands issued
+        by the pass), and it makes the thermostat the first row of the
+        pass's context, so the fan/switch rows augment with the thermostat
+        as the state origin instead of with the first call_service row.
 
         Fan speed is controlled relative to a dual temperature range (target_temp_low to target_temp_high):
         1. If HVAC mode is OFF, do nothing (the thermostat is off, not the fans)
@@ -672,6 +671,11 @@ class FanThermostatClimate(RestoreClimate):
         The desired speed is recalculated from the current sensor state on
         every pass - the physical state of the fans is never read or remembered.
         """
+        # Write the thermostat state first (see the docstring): the state
+        # row becomes the first row of this context, so the fan/switch rows
+        # in the Activity details trace carry it as the state origin.
+        self.async_write_ha_state()
+
         # 1. HVAC mode off - the thermostat is off, not the fans. Do nothing:
         # the physical fans stay exactly as the user left them.
         if self._hvac_mode == HVACMode.OFF:
@@ -751,6 +755,9 @@ class FanThermostatClimate(RestoreClimate):
         The same context is passed to every service call the pass issues
         and set on this entity, so the Activity details trace can link the
         originator to the fan/switch changes (and the thermostat itself).
+        The thermostat writes its state at the top of the pass (see
+        ``_control_fans``), so the thermostat row is the first row of this
+        context and the fan/switch rows augment with it as state origin.
 
         The marker subclass doubles as the self-initiation check in
         ``_handle_external_change``: the state-change events for the calls in
@@ -859,12 +866,14 @@ class FanThermostatClimate(RestoreClimate):
         _LOGGER.info("External change detected on %s - entering manual override mode", entity_id)
         # Link the switch's state write (the visible override transition) to
         # the external event, the same convention automations use for their
-        # own state row. This is a fresh plain child context - the event is
-        # not self-initiated, so it must not carry the marker subclass.
+        # own state row. The context is the event's own context: it is not
+        # self-initiated (the marker context was rejected above), so it is
+        # guaranteed to be a plain context and carries the user attribution
+        # of the originating change.
         controller = get_controller(self.hass, self._config_entry)
         switch_handle = controller.switch_handle() if controller is not None else None
         if switch_handle is not None:
-            switch_handle.enter(Context(parent_id=context.id) if context is not None else None)
+            switch_handle.enter(context)
 
     def _reported_fan_percentage(self, new_state: State | None) -> int | None:
         """Return the reported fan percentage from a state, or None if indeterminate.
@@ -928,7 +937,11 @@ class FanThermostatClimate(RestoreClimate):
             return
         if not active:
             self._control_fans(self._new_trigger_context())
-        self.async_write_ha_state()
+        else:
+            # On enter no control pass runs: the thermostat does not react,
+            # but the state still needs writing so the override transition
+            # is visible.
+            self.async_write_ha_state()
 
     def _cancel_motion_timer(self) -> None:
         """Cancel the motion inactive timer."""
@@ -987,7 +1000,6 @@ class FanThermostatClimate(RestoreClimate):
         parent_id = self._context.id if self._context is not None else None
         context = self._new_trigger_context(parent_id=parent_id)
         self._control_fans(context)
-        self.async_write_ha_state()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set the target temperature range."""
@@ -1017,4 +1029,3 @@ class FanThermostatClimate(RestoreClimate):
         parent_id = self._context.id if self._context is not None else None
         context = self._new_trigger_context(parent_id=parent_id)
         self._control_fans(context)
-        self.async_write_ha_state()

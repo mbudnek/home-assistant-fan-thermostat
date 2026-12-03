@@ -1197,11 +1197,11 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
 ) -> None:
     """An external fan change links the override switch's state write to that event.
 
-    The fresh plain Context attached to the switch's state write is parented
-    to the external event's context id, so the trace links the originator
-    (wall switch, automation) to the switch (the visible override transition;
-    the climate entity's own state write is skipped because nothing about it
-    changed). It must not be a marker context - the event is not self-initiated.
+    The context attached to the switch's state write is the external event's
+    own context (the same provenance the trace uses for the originating
+    change, so the chain renders the external change as the cause of the
+    visible override transition). It must not be a marker context - the event
+    is not self-initiated.
     """
     from custom_components.fan_thermostat.climate import _ControlPassContext
 
@@ -1232,11 +1232,48 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.context is not None
-    # The switch's state row carries a fresh child context...
-    assert switch_state.context.parent_id == external_context_id
-    assert switch_state.context.id != external_context_id
+    # The switch's state row carries the external event's own context...
+    assert switch_state.context.id == external_context_id
     # ...and it is not a marker context (the event is not ours)
     assert not isinstance(switch_state.context, _ControlPassContext)
+
+
+async def test_thermostat_state_written_before_fan_commands_fire(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The thermostat state is written before any fan commands fire.
+
+    Regression test for the Activity details trace: the thermostat row must
+    be the first row of the pass context, so the fan/switch rows augment with
+    the thermostat as the state origin. This requires the write to happen at
+    the top of the pass - before the fan service calls are fired.
+    """
+    seen_state_at_call = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        state = hass.states.get("climate.bedroom_fan_thermostat")
+        assert state is not None
+        seen_state_at_call.append((state.state, state.attributes.get("percentage")))
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on",
+            {"percentage": call.data["percentage"]},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+
+    # Temperature 85 -> target range 72-78 -> full speed (100%)
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    assert seen_state_at_call
+    # The state is already final when the fan commands run, so the row is
+    # the first row of the pass context.
+    assert seen_state_at_call[0][1] == 100
 
 
 async def test_set_temperature_persists_via_restore_cache(
