@@ -586,6 +586,147 @@ async def test_manual_override_exit_turns_fan_on_when_fan_is_off(
     assert climate_state.attributes.get("percentage") == 100
 
 
+async def test_manual_override_exit_links_fan_context_to_switch_context(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The resumed control pass parents its fan rows to the override-exit event.
+
+    The fan state-change events carry a marker pass context whose parent is the
+    context of the switch state write (the event that cleared the override), so
+    the Activity details trace links the fan changes to that event - the user's
+    action in the manual-toggle case.
+    """
+    from custom_components.fan_thermostat.climate import _ControlPassContext
+
+    fan_contexts = []
+
+    def _listener(event: Event[EventStateChangedData]) -> None:
+        if event.data.get("entity_id") == "fan.bedroom_fan":
+            fan_contexts.append(event.context)
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on",
+            {"percentage": call.data["percentage"]},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+    hass.bus.async_listen(EVENT_STATE_CHANGED, _listener)
+
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
+
+    # Temp above setpoint: thermostat wants 100%
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    await _advance_past_startup_window(hass)
+    # User manually turns the fan off (external change) -> manual override
+    hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0})
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+    fan_contexts.clear()
+
+    # User turns the override off: the resumed pass issues the fan command
+    await hass.services.async_call(
+        "switch",
+        "turn_off",
+        {ATTR_ENTITY_ID: "switch.bedroom_fan_thermostat_manual_override"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_OFF
+    assert switch_state.context is not None
+
+    assert fan_contexts
+    assert all(isinstance(ctx, _ControlPassContext) for ctx in fan_contexts)
+    assert all(ctx.parent_id == switch_state.context.id for ctx in fan_contexts)
+
+
+async def test_manual_override_auto_clear_exit_produces_fresh_context(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """The auto-clear timer exits with a fresh, unparented pass.
+
+    By the time the timer fires, the switch's enter-time context is stale
+    (older than the write-time staleness window), so the state write drops
+    it and the resumed pass falls back to a fresh context - the timer is not
+    a user action and must not be attributed to the override's origin.
+    """
+    import time as time_module
+    from unittest.mock import patch
+
+    import homeassistant.helpers.entity as entity_module
+
+    from custom_components.fan_thermostat.climate import _ControlPassContext
+
+    fan_contexts = []
+
+    def _listener(event: Event[EventStateChangedData]) -> None:
+        if event.data.get("entity_id") == "fan.bedroom_fan":
+            fan_contexts.append(event.context)
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on",
+            {"percentage": call.data["percentage"]},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+    hass.bus.async_listen(EVENT_STATE_CHANGED, _listener)
+
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 60)
+
+    # Temp above setpoint: thermostat wants 100%
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    await _advance_past_startup_window(hass)
+    # User manually turns the fan off (external change) -> manual override
+    hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0})
+    await hass.async_block_till_done()
+    switch_state_mid = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state_mid is not None
+    assert switch_state_mid.state == STATE_ON
+    enter_context_id = switch_state_mid.context.id
+
+    fan_contexts.clear()
+
+    # Simulate the elapsed time between the override enter and the timer fire:
+    # patch the write-time clock forward so the staleness guard drops the
+    # enter-time context, exactly as it does in production after the
+    # configured delay has passed.
+    real_time = time_module.time()
+    with patch.object(entity_module, "timer", lambda: real_time + 60):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+        await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_OFF
+    # The stale enter-time context was dropped at write time - the row carries
+    # the state store's auto-generated context, not the override-enter context
+    assert switch_state.context is not None
+    assert switch_state.context.id != enter_context_id
+
+    assert fan_contexts
+    assert all(isinstance(ctx, _ControlPassContext) for ctx in fan_contexts)
+    assert all(ctx.parent_id is None for ctx in fan_contexts)
+
+
 async def test_turn_on(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

@@ -309,8 +309,16 @@ class FanThermostatManualOverride(SwitchEntity, RestoreEntity):
         self.exit()
 
     def _notify_climate(self) -> None:
-        """Push this switch's state to the climate entity."""
+        """Push this switch's state to the climate entity.
+
+        The switch's own current context (as written in the state change just
+        above) is passed along: on the exit path it is what the climate should
+        parent the resumed control pass to, so the trace links the fan changes
+        to the event that cleared the override. The context is read after the
+        state write, so a stale one has already been dropped there and the
+        pass falls back to a fresh context.
+        """
         controller = get_controller(self.hass, self._config_entry)
         if controller is None or controller.climate is None:
             return
-        controller.climate._on_switch_override_changed(self._is_on)
+        controller.climate._on_switch_override_changed(self._is_on, self._context)

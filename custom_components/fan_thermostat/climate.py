@@ -926,17 +926,25 @@ class FanThermostatClimate(RestoreClimate):
             self._startup_ignore_timer = None
 
     @callback
-    def _on_switch_override_changed(self, active: bool) -> None:
+    def _on_switch_override_changed(self, active: bool, context: Context | None = None) -> None:
         """React to the override switch's state change.
 
         The switch owns the override state; the climate only reacts to it.
         On enter the gate is evaluated fresh for every control pass, so there
         is nothing to record. On exit, automatic control resumes.
+
+        ``context`` is the context of the event that cleared the override
+        (the switch's own context at the time it wrote its state, or None
+        when that has been dropped - e.g. the auto-clear timer). The exit
+        pass parents its fresh trigger context to it, so the Activity
+        details trace links the fan changes to that event - the user's
+        action, or nothing at all when the timer fired.
         """
         if not self._ready:
             return
         if not active:
-            self._control_fans(self._new_trigger_context())
+            parent_id = context.id if context is not None else None
+            self._control_fans(self._new_trigger_context(parent_id=parent_id))
         else:
             # On enter no control pass runs: the thermostat does not react,
             # but the state still needs writing so the override transition
