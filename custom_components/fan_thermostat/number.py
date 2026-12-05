@@ -68,8 +68,8 @@ class FanThermostatNumberEntity(RestoreNumber):
 
     Genuine value changes and genuine removals are pushed to the controller,
     which forwards them to the registered handlers (the climate re-arms its
-    timers and re-runs a control pass; the switch re-arms its auto-clear
-    timer). Pushing from the entity is the single source of truth for "the
+    timers and re-runs a control pass; the override timer re-arms its
+    auto-clear timer). Pushing from the entity is the single source of truth for "the
     value genuinely changed" - a state-change track fires for removals and
     re-adds too.
     """
