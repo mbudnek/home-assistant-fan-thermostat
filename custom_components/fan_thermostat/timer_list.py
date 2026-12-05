@@ -5,30 +5,38 @@ the single source of truth for the override state: on/off, the countdown and
 the persisted end time. The switch entity is only a facade - it keeps the
 override visible and forwards user actions (turn on/off) to this entity.
 
-The entity is strictly read-only through the public timer_list API (services
-and voice): every action method raises ``IntentHandleError`` with the
-``no_timer_support`` response key, so services and the voice assistant report
-"timers not supported" instead of mutating the internal state. ``get_timers``
-and the websocket API stay available as read-only.
+The list holds exactly one timer: the manual override timer. The public
+timer_list API is intentionally limited: creating a timer (with any duration)
+starts or replaces the override, pausing/resuming freezes/resumes the
+countdown, adding or subtracting time re-arms the countdown, and cancelling
+or removing the timer exits the override. ``finish_timer`` is blocked. The
+name is retained for display only - it never affects the duration or the
+restore path. ``get_timers`` and the websocket API stay available read-only.
 
-Only the climate entity and the internal transitions drive the override,
-through :meth:`enter` and :meth:`exit` (and the restore path).
+Automatic manual override (external change detected, or the switch turned on)
+still arms the timer for the configured ``manual_override_time`` through
+:meth:`enter`; only the create path accepts an arbitrary duration.
 
 State restore: the override is restored with its persisted end time (extra
 restore state data), re-arming only the time remaining at shutdown so the
 override cannot outlive its original end time no matter how many restarts
 happened in between. An override that expired while the instance was down is
 not restored at all. When no end time was persisted the auto-expiry is
-disabled, so the override is restored without a timer.
+disabled, so the override is restored without a timer. A paused override is
+restored as paused with the frozen remaining time.
 """
 
+import dataclasses
+import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from homeassistant.components.intent.timers import NO_TIMER_SUPPORT_RESPONSE
 from homeassistant.components.timer_list import (
     InMemoryTimerListEntity,
     TimerItem,
+    TimerListEntityFeature,
     TimerListEventType,
     TimerStatus,
 )
@@ -36,6 +44,7 @@ from homeassistant.components.timer_list.entity import TimerListEvent
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.intent import IntentHandleError
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
@@ -54,34 +63,73 @@ from .controller import (
 class _OverrideEndData(ExtraStoredData):
     """Extra stored data for the manual override timer.
 
-    Persists the time at which the override expires so a restart can
-    re-enable the override with the same end time instead of re-deriving it
-    from a freshly written last_changed.
+    Persists the time at which a running override expires (and, for a paused
+    override, the frozen remaining time) so a restart can re-enable the
+    override with the same end time instead of re-deriving it from a freshly
+    written last_changed. The display-only timer name is persisted too, so a
+    restored timer shows the same name in the UI.
     """
 
-    def __init__(self, end: datetime) -> None:
-        """Initialize the data with the persisted end time."""
+    def __init__(
+        self,
+        *,
+        end: datetime | None,
+        paused_remaining: timedelta | None,
+        name: str | None,
+    ) -> None:
+        """Initialize the data with the persisted end time or frozen remaining time."""
         self._end = end
+        self._paused_remaining = paused_remaining
+        self._name = name
 
-    def as_dict(self) -> dict[str, str]:
+    def as_dict(self) -> dict[str, Any]:
         """Return a dict representation of the extra data."""
-        return {"override_end": self._end.isoformat()}
+        data: dict[str, Any] = {}
+        if self._name:
+            data["name"] = self._name
+        if self._end is not None:
+            data["override_end"] = self._end.isoformat()
+        if self._paused_remaining is not None:
+            data["paused_remaining_seconds"] = self._paused_remaining.total_seconds()
+        return data
 
 
-def _stored_override_end(extra_data: ExtraStoredData | None) -> datetime | None:
-    """Parse the persisted override end time from restored extra data."""
+@dataclasses.dataclass(frozen=True)
+class _StoredOverrideData:
+    """Parsed extra restore state data for the manual override."""
+
+    end: datetime | None = None
+    paused_remaining: timedelta | None = None
+    name: str | None = None
+
+
+def _stored_override_data(extra_data: ExtraStoredData | None) -> _StoredOverrideData:
+    """Parse the persisted override state from restored extra data."""
     if extra_data is None:
-        return None
+        return _StoredOverrideData()
     try:
-        raw = extra_data.as_dict().get("override_end")
-        end = dt_util.parse_datetime(raw) if isinstance(raw, str) else None
+        raw = extra_data.as_dict()
     except Exception:
-        return None
-    if end is None:
-        return None
-    if end.tzinfo is None:
-        end = end.replace(tzinfo=UTC)
-    return end
+        return _StoredOverrideData()
+
+    end: datetime | None = None
+    raw_end = raw.get("override_end")
+    if isinstance(raw_end, str):
+        parsed = dt_util.parse_datetime(raw_end)
+        if parsed is not None:
+            end = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+    name: str | None = None
+    raw_name = raw.get("name")
+    if isinstance(raw_name, str) and raw_name:
+        name = raw_name
+
+    paused_remaining: timedelta | None = None
+    raw_remaining = raw.get("paused_remaining_seconds")
+    if isinstance(raw_remaining, (int, float)) and not isinstance(raw_remaining, bool):
+        paused_remaining = timedelta(seconds=raw_remaining)
+
+    return _StoredOverrideData(end=end, paused_remaining=paused_remaining, name=name)
 
 
 async def async_setup_entry(
@@ -100,16 +148,29 @@ async def async_setup_entry(
 
 
 class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
-    """A read-only timer list that owns the manual override state.
+    """The timer list that owns the manual override state.
 
-    The public action methods are blocked (``no_timer_support``): the entity
-    owns an internal override, not user-facing timers. Only :meth:`enter` and
-    :meth:`exit` drive it, and only from the climate entity (external-change
-    detection) and the internal auto-clear path.
+    The list always holds at most one timer: the manual override timer. The
+    public API is limited on purpose - creating a timer (with any duration)
+    starts or replaces the override, pausing/resuming freezes/resumes the
+    countdown, adding or subtracting time re-arms the countdown, and cancelling
+    or removing the timer exits the override. ``finish_timer`` stays blocked.
+    The user-supplied name is retained for display only and never affects the
+    duration, the expiry or the restore path. Automatic override (external
+    change detection or the switch) arms the timer for the configured
+    ``manual_override_time`` through :meth:`enter`.
     """
 
-    # The override is owned internally: the public timer_list API is read-only.
-    _attr_supported_features = 0
+    # Only the operations the user is allowed to drive: set (create), pause,
+    # resume, add/subtract, cancel, remove. Finishing the timer early is not
+    # offered: it is equivalent to the natural expiry and covered by cancel.
+    _attr_supported_features = (
+        TimerListEntityFeature.CREATE_TIMER
+        | TimerListEntityFeature.PAUSE_TIMER
+        | TimerListEntityFeature.CANCEL_TIMER
+        | TimerListEntityFeature.REMOVE_TIMER
+        | TimerListEntityFeature.ADD_TIME
+    )
     _attr_has_entity_name = True
     _attr_translation_key = "manual_override"
     # Fully push-driven; the entity schedules its own countdown.
@@ -155,10 +216,31 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
 
     @property
     def extra_restore_state_data(self) -> ExtraStoredData | None:
-        """Return the persisted override end time, or None when not active."""
-        if not self._is_on or self._override_end is None:
+        """Return the persisted override state, or None when not active.
+
+        A paused timer persists the frozen remaining time; a running one
+        persists the effective end time; an indefinite override (no timer)
+        persists nothing. The display-only timer name travels along with
+        whichever of the two is persisted.
+        """
+        if not self._is_on:
             return None
-        return _OverrideEndData(self._override_end)
+        timer = self._active_timer()
+        if timer is not None and timer.status == TimerStatus.PAUSED:
+            if timer.paused_remaining is None:
+                return None
+            return _OverrideEndData(
+                end=None,
+                paused_remaining=timer.paused_remaining,
+                name=timer.name,
+            )
+        if self._override_end is None:
+            return None
+        return _OverrideEndData(
+            end=self._override_end,
+            paused_remaining=None,
+            name=timer.name if timer is not None else None,
+        )
 
     # ------------------------------------------------------------------
     # Override-change listeners (drive the switch facade)
@@ -186,43 +268,96 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
             listener(active, context)
 
     # ------------------------------------------------------------------
-    # Read-only public API
-    # ------------------------------------------------------------------
-
-    # Every public action method is blocked with the no_timer_support response
-    # key: the entity owns an internal override, not user-facing timers. The
-    # services are additionally blocked via the zero supported-features flag,
-    # and the voice assistant (which calls these methods directly and does not
-    # check supported_features) reports no_timer_support. Internal transitions
-    # call the base machinery directly instead.
+    # Public API
+    # --------------------------------------------------------------------
+    # Only the operations the user is allowed to drive are exposed. Everything
+    # else stays blocked so the countdown can never diverge from the override
+    # owned here. The voice assistant calls these methods directly (it does
+    # not check supported_features), so a blocked operation raises
+    # IntentHandleError with the no_timer_support response key rather than
+    # mutating internal state. Internal transitions (enter/exit, the restore
+    # path and the setting-change handler) call the base machinery directly.
 
     async def async_create_timer(self, *, name: str | None, duration: timedelta) -> str:
-        """Create a new timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support creating timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Start or replace the manual override timer.
+
+        Creating a timer starts the override (turning it on if it was off)
+        with the given duration, replacing any existing timer - the list always
+        holds at most one timer. An optional name is retained on the item for
+        display only and never affects the duration or the restore path.
+        """
+        seconds = duration.total_seconds()
+        if seconds <= 0:
+            raise ServiceValidationError("Timer duration must be positive")
+        timer = self._start_override(seconds, name, self._context)
+        assert timer is not None
+        return timer.timer_id
 
     async def async_pause_timer(self, timer_id: str) -> None:
-        """Pause an active timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support pausing timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Pause the override timer, freezing the time left on it."""
+        timer = self._get_timer(timer_id)
+        if timer.status != TimerStatus.ACTIVE:
+            return
+        timer.paused_remaining = timer.remaining_at(dt_util.utcnow())
+        timer.finishes_at = None
+        timer.status = TimerStatus.PAUSED
+        self._unschedule(timer_id)
+        # No running timer: restore the frozen remaining instead of an end time.
+        self._override_end = None
+        self._notify(TimerListEventType.PAUSED, timer)
 
     async def async_unpause_timer(self, timer_id: str) -> None:
-        """Resume a paused timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support resuming timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Resume a paused override timer, counting down again."""
+        timer = self._get_timer(timer_id)
+        if timer.status != TimerStatus.PAUSED or timer.paused_remaining is None:
+            return
+        self._schedule(timer, dt_util.utcnow() + timer.paused_remaining)
+        timer.paused_remaining = None
+        timer.status = TimerStatus.ACTIVE
+        self._override_end = timer.finishes_at
+        self._notify(TimerListEventType.UNPAUSED, timer)
 
     async def async_cancel_timer(self, timer_id: str) -> None:
-        """Cancel a timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support cancelling timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Cancel the override timer: exit the manual override."""
+        self._get_timer(timer_id)
+        self.exit(self._context)
 
     async def async_finish_timer(self, timer_id: str) -> None:
         """Finish a timer early. Blocked: this entity owns the override state."""
         raise IntentHandleError("Timer list does not support finishing timers", NO_TIMER_SUPPORT_RESPONSE)
 
     async def async_add_time(self, timer_id: str, duration: timedelta) -> None:
-        """Add (or subtract) time on a timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support changing timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Add (or, with a negative duration, subtract) time on the timer.
+
+        Reshaping the countdown never exits the override - except when the
+        remaining time runs out, which is equivalent to the timer finishing
+        naturally.
+        """
+        timer = self._get_timer(timer_id)
+        if timer.status not in (TimerStatus.ACTIVE, TimerStatus.PAUSED) or not duration:
+            return
+        now = dt_util.utcnow()
+        remaining = timer.remaining_at(now) + duration
+        if remaining <= timedelta(0):
+            self._archive(timer, TimerStatus.FINISHED)
+            return
+        if timer.status == TimerStatus.PAUSED:
+            timer.paused_remaining = remaining
+        else:
+            self._schedule(timer, now + remaining)
+            self._override_end = timer.finishes_at
+        # Round up to whole seconds: the timer's sub-second age would otherwise
+        # make the total fall short of what was asked for.
+        timer.total_duration = max(
+            timer.total_duration,
+            timedelta(seconds=math.ceil(remaining.total_seconds())),
+        )
+        self._notify(TimerListEventType.TIME_CHANGED, timer, delta=duration)
 
     async def async_remove_timer(self, timer_id: str) -> None:
-        """Remove a timer. Blocked: this entity owns the override state."""
-        raise IntentHandleError("Timer list does not support removing timers", NO_TIMER_SUPPORT_RESPONSE)
+        """Remove the override timer: exit the manual override."""
+        self._get_timer(timer_id)
+        self.exit(self._context)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -297,31 +432,48 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         time remaining at restart is re-armed and an override that already
         expired while the instance was down is not restored at all. When no
         end time is persisted the auto-expiry is disabled, so the override is
-        restored without a timer. The climate entity queries this entity's
-        state for its control passes, so it picks up the restored override
-        automatically.
+        restored without a timer. An override that was paused at shutdown is
+        restored as paused with the frozen remaining time. The climate entity
+        queries this entity's state for its control passes, so it picks up the
+        restored override automatically.
         """
         last_state = await self.async_get_last_state()
         if last_state is None or last_state.state != STATE_ON:
             return
 
-        end = _stored_override_end(await self.async_get_last_extra_data())
-        if end is None:
+        stored = _stored_override_data(await self.async_get_last_extra_data())
+        now = dt_util.utcnow()
+
+        if stored.paused_remaining is not None:
+            # The override was paused at shutdown: restore the timer frozen,
+            # not running. A frozen remaining time at or below zero means the
+            # override expired while the instance was down.
+            if stored.paused_remaining <= timedelta(0):
+                return
+            self._is_on = True
+            timer = self._new_timer(now, stored.paused_remaining, name=stored.name)
+            timer.status = TimerStatus.PAUSED
+            timer.paused_remaining = stored.paused_remaining
+            self._override_end = None
+            self._notify_climate()
+            self._notify_override_listeners(True, None)
+            return
+
+        if stored.end is None:
             # Auto-expiry disabled: restore the override without a timer.
             self._is_on = True
             self._notify_climate()
             self._notify_override_listeners(True, None)
             return
 
-        remaining = (end - dt_util.utcnow()).total_seconds()
+        remaining = (stored.end - now).total_seconds()
         if remaining <= 0:
             # The override expired while the instance was down: do not restore it.
             return
         self._is_on = True
-        now = dt_util.utcnow()
-        timer = self._new_timer(now, timedelta(seconds=remaining))
-        self._schedule(timer, end)
-        self._override_end = end
+        timer = self._new_timer(now, timedelta(seconds=remaining), name=stored.name)
+        self._schedule(timer, stored.end)
+        self._override_end = stored.end
         self._notify_climate()
         self._notify_override_listeners(True, None)
 
@@ -340,21 +492,37 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         """
         if self._is_on:
             return
-        self._is_on = True
+        self._start_override(self._manual_override_time, None, context)
+
+    @callback
+    def _start_override(self, duration: float, name: str | None, context: Context | None) -> TimerItem | None:
+        """Start the override with a fixed duration, replacing any existing timer.
+
+        The persisted end time follows the duration: the override cannot
+        outlive its original end time no matter how many restarts happened in
+        between. ``duration`` <= 0 disables auto-expiry and leaves the override
+        on without a timer. Returns the created timer, or None when the override
+        was started indefinitely.
+        """
         if context is not None:
             self.async_set_context(context)
-        duration = self._manual_override_time
+        self._is_on = True
+        self._delete_all_timers()
         if duration <= 0:
             self._override_end = None
             self.async_write_ha_state()
-        else:
-            now = dt_util.utcnow()
-            self._override_end = now + timedelta(seconds=duration)
-            timer = self._new_timer(now, timedelta(seconds=duration))
-            self._schedule(timer, self._override_end)
-            self._notify(TimerListEventType.CREATED, timer)
+            self._notify_climate()
+            self._notify_override_listeners(True, self._context)
+            return None
+        now = dt_util.utcnow()
+        self._override_end = now + timedelta(seconds=duration)
+        timer = self._new_timer(now, timedelta(seconds=duration), name=name)
+        self._schedule(timer, self._override_end)
+        self._notify(TimerListEventType.CREATED, timer)
+        self.async_write_ha_state()
         self._notify_climate()
         self._notify_override_listeners(True, self._context)
+        return timer
 
     def exit(self, context: Context | None = None) -> None:
         """Exit manual override: clear the override and resume automatic control.
@@ -404,6 +572,17 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         new_duration = self._manual_override_time
         active = self._active_timer()
 
+        if active is not None and active.status == TimerStatus.PAUSED:
+            # A paused timer keeps its frozen remaining time: the setting only
+            # applies when auto-expiry is disabled, in which case the timer is
+            # dropped and the override stays on indefinitely.
+            if new_duration > 0:
+                return
+            self._delete_all_timers()
+            self._override_end = None
+            self.async_write_ha_state()
+            return
+
         if new_duration <= 0:
             # Auto-expiry disabled: drop the timer; the override stays on.
             self._delete_all_timers()
@@ -434,11 +613,11 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _new_timer(self, now: datetime, duration: timedelta) -> TimerItem:
+    def _new_timer(self, now: datetime, duration: timedelta, name: str | None = None) -> TimerItem:
         """Create and register an internal active timer for ``duration``."""
         timer = TimerItem(
             timer_id=ulid_util.ulid_now(),
-            name=None,
+            name=name,
             status=TimerStatus.ACTIVE,
             created_duration=duration,
             created_at=now,
