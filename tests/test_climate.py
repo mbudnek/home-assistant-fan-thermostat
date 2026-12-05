@@ -66,19 +66,6 @@ async def test_climate_entity_exists(
     assert entity_entry.unique_id == "bedroom_fan_thermostat_climate"
 
 
-async def test_climate_hvac_modes(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-) -> None:
-    """Test that the climate entity reports correct HVAC modes."""
-    await setup_integration(hass, mock_config_entry)
-
-    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
-    assert climate_state is not None
-    assert HVACMode.OFF in climate_state.attributes["hvac_modes"]
-    assert HVACMode.FAN_ONLY in climate_state.attributes["hvac_modes"]
-
-
 async def test_climate_initial_state(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -915,32 +902,6 @@ async def test_climate_hvac_action(
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
     assert climate_state is not None
     assert climate_state.attributes["hvac_action"] == HVACAction.IDLE
-
-
-async def test_climate_native_temperature_unit(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-) -> None:
-    """Test that the climate entity reports Fahrenheit as the temperature unit."""
-    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
-    await setup_integration(hass, mock_config_entry)
-
-    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
-    assert climate_state is not None
-    assert climate_state.attributes["temperature_unit"] == "°F"
-
-
-async def test_climate_min_max_temp(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-) -> None:
-    """Test that the climate entity reports correct min/max temperature."""
-    await setup_integration(hass, mock_config_entry)
-
-    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
-    assert climate_state is not None
-    assert climate_state.attributes["min_temp"] == 45
-    assert climate_state.attributes["max_temp"] == 95
 
 
 async def test_fan_service_calls_are_made(

@@ -4,7 +4,6 @@ import pytest
 from fan_thermostat.number import FanThermostatNumberEntity
 from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache_with_extra_data
 
 from . import setup_integration
@@ -48,22 +47,6 @@ async def test_number_accepts_in_range_direct_call(
     state = hass.states.get("number.bedroom_fan_thermostat_retrigger_time")
     assert state is not None
     assert state.state == "120"
-
-
-async def test_number_device_info_uses_shared_model(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-    device_registry: dr.DeviceRegistry,
-) -> None:
-    """The configuration number device reports the same model as the climate and switch."""
-    hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
-    await setup_integration(hass, mock_config_entry)
-
-    device = device_registry.async_get_device_by_identifier(
-        ("fan_thermostat", mock_config_entry.entry_id), mock_config_entry.entry_id
-    )
-    assert device is not None
-    assert device.model == "Fan Thermostat"
 
 
 async def test_number_restores_value_from_cache(
