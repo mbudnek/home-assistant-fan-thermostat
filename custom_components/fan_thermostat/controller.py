@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.timer_list import TimerListEntity
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -15,34 +15,34 @@ from .const import DOMAIN
 
 if TYPE_CHECKING:
     from .climate import FanThermostatClimate
-    from .switch import FanThermostatManualOverride
+    from .timer_list import FanThermostatManualOverrideTimer
 
 _LOGGER = logging.getLogger(__name__)
 
-# Keys of the entities that coordinate startup readiness. The switch and
-# the three number settings are always expected; the temperature operation
-# select is only expected when multiple temperature sensors are configured
-# (the select platform only creates the entity in that case).
-KEY_SWITCH = "switch"
+# Keys of the entities that coordinate startup readiness. The manual override
+# timer and the three number settings are always expected; the temperature
+# operation select is only expected when multiple temperature sensors are
+# configured (the select platform only creates the entity in that case).
+KEY_MANUAL_OVERRIDE_TIMER = "manual_override_timer"
 KEY_RETRIGGER_TIME = "retrigger_time"
 KEY_MOTION_TIMEOUT = "motion_timeout"
 KEY_MANUAL_OVERRIDE_TIME = "manual_override_time"
 KEY_TEMPERATURE_OPERATION = "temperature_operation"
 
 _KEY_PLATFORM = {
-    KEY_SWITCH: "switch",
+    KEY_MANUAL_OVERRIDE_TIMER: "timer_list",
     KEY_TEMPERATURE_OPERATION: "select",
 }
 
-# unique_id suffix per key (the switch uses the "override" suffix).
+# unique_id suffix per key (the timer uses the "override_timer" suffix).
 _KEY_UNIQUE_SUFFIX = {
-    KEY_SWITCH: "override",
+    KEY_MANUAL_OVERRIDE_TIMER: "override_timer",
 }
 
 
 def expected_keys(config_entry: ConfigEntry) -> list[str]:
     """Return the list of expected entity keys for this config entry."""
-    keys = [KEY_SWITCH, KEY_RETRIGGER_TIME, KEY_MOTION_TIMEOUT, KEY_MANUAL_OVERRIDE_TIME]
+    keys = [KEY_MANUAL_OVERRIDE_TIMER, KEY_RETRIGGER_TIME, KEY_MOTION_TIMEOUT, KEY_MANUAL_OVERRIDE_TIME]
     temperature_sensors = config_entry.data.get("temperature_sensors", [])
     if len(temperature_sensors) >= 2:
         keys.append(KEY_TEMPERATURE_OPERATION)
@@ -79,7 +79,7 @@ class FanThermostatController:
     Settings entities (numbers and the temperature operation select) push
     genuine value changes and genuine removals to the handlers registered
     via :meth:`add_setting_handler` - the climate re-arms its timers and the
-    switch re-arms its auto-clear timer from those notifications. The
+    override timer re-arms its auto-clear timer from those notifications. The
     settings entities notify instead of being tracked: the entity that owns
     the value is the only one that knows when the value genuinely changed
     (a state-change track can also fire for removal and re-add events).
@@ -92,7 +92,7 @@ class FanThermostatController:
         self.climate: FanThermostatClimate | None = None
         self._expected = set(expected)
         self._ready: set[str] = set()
-        self._entities: dict[str, NumberEntity | SelectEntity | SwitchEntity] = {}
+        self._entities: dict[str, NumberEntity | SelectEntity | TimerListEntity] = {}
         self._startup_callbacks: list[Callable[[], None]] = []
         self._gate_open = False
         self._setting_handlers: dict[str, list[Callable[[], None]]] = {}
@@ -112,7 +112,7 @@ class FanThermostatController:
             if registry_entry is not None and registry_entry.disabled:
                 self.mark_ready(key)
 
-    def register(self, key: str, entity: NumberEntity | SelectEntity | SwitchEntity) -> None:
+    def register(self, key: str, entity: NumberEntity | SelectEntity | TimerListEntity) -> None:
         """Register an entity and mark its key ready."""
         self._entities[key] = entity
         self.mark_ready(key)
@@ -209,7 +209,7 @@ class FanThermostatController:
             return
         self._dispatch_setting_handlers(key)
 
-    def entity_handle(self, key: str) -> NumberEntity | SelectEntity | SwitchEntity | None:
+    def entity_handle(self, key: str) -> NumberEntity | SelectEntity | TimerListEntity | None:
         """Return the registered entity for a key, if any."""
         return self._entities.get(key)
 
@@ -223,14 +223,14 @@ class FanThermostatController:
         entity = self._entities.get(KEY_TEMPERATURE_OPERATION)
         return entity if isinstance(entity, SelectEntity) else None
 
-    def switch_handle(self) -> FanThermostatManualOverride | None:
-        """Return the registered manual override switch, if any."""
-        # Imported lazily: importing the switch module here would be circular
-        # (the switch platform registers with the controller).
-        from .switch import FanThermostatManualOverride
+    def timer_handle(self) -> FanThermostatManualOverrideTimer | None:
+        """Return the registered manual override timer, if any."""
+        # Imported lazily: importing the timer_list module here would be
+        # circular (the timer platform registers with the controller).
+        from .timer_list import FanThermostatManualOverrideTimer
 
-        entity = self._entities.get(KEY_SWITCH)
-        return entity if isinstance(entity, FanThermostatManualOverride) else None
+        entity = self._entities.get(KEY_MANUAL_OVERRIDE_TIMER)
+        return entity if isinstance(entity, FanThermostatManualOverrideTimer) else None
 
 
 def get_controller(hass: HomeAssistant, config_entry: ConfigEntry) -> FanThermostatController | None:
@@ -273,9 +273,9 @@ def temperature_operation(hass: HomeAssistant, config_entry: ConfigEntry, defaul
 
 
 def override_active(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Return True if the manual override switch is currently on."""
+    """Return True if the manual override is currently active."""
     controller = get_controller(hass, config_entry)
     if controller is None:
         return False
-    handle = controller.switch_handle()
+    handle = controller.timer_handle()
     return handle is not None and handle.is_on

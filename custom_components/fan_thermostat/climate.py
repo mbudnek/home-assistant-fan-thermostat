@@ -94,7 +94,7 @@ class FanThermostatClimate(RestoreClimate):
     temperature readings from configured sensors. It supports:
     - Temperature-based automatic fan speed control (linear scaling)
     - Motion sensor integration (fan only runs when motion is detected)
-    - Manual override switch to temporarily disable automatic control
+    - Manual override to temporarily disable automatic control
     - Retrigger time to prevent rapid fan cycling
 
     Fan speed is controlled relative to a dual temperature range:
@@ -218,7 +218,7 @@ class FanThermostatClimate(RestoreClimate):
         return HVACAction.IDLE
 
     def _manual_override_active(self) -> bool:
-        """Return True if the override switch is on (the switch owns the state)."""
+        """Return True if the manual override is active (the timer owns the state)."""
         return override_active(self.hass, self._config_entry)
 
     @property
@@ -277,9 +277,9 @@ class FanThermostatClimate(RestoreClimate):
         await super().async_added_to_hass()
 
         # Register with the shared controller. Platforms are set up concurrently,
-        # so the switch may be added before (or after) this entity. The switch
-        # owns the manual override state, so the climate only queries it; on
-        # startup the gate is evaluated fresh for every control pass.
+        # so the override timer may be added before (or after) this entity. The
+        # timer owns the manual override state, so the climate only queries it;
+        # on startup the gate is evaluated fresh for every control pass.
         controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.climate = self
@@ -326,7 +326,7 @@ class FanThermostatClimate(RestoreClimate):
         # Arm the startup grace window: fan/switch integrations report their own
         # state when they boot, and that boot report was not requested by the
         # thermostat. While the window is pending, external-change events are
-        # ignored so a boot report cannot flip the manual override switch on.
+        # ignored so a boot report cannot flip the manual override on.
         self._startup_ignore_timer = async_call_later(
             self.hass, STARTUP_GRACE_SECONDS, self._clear_startup_ignore_timer
         )
@@ -335,11 +335,11 @@ class FanThermostatClimate(RestoreClimate):
         # current state of the sensors - the fan's speed is never recovered
         # from the previous session (fans may cycle off/on on reboot).
         #
-        # The startup callback fires once every expected entity (switch,
-        # numbers, and the temperature operation select when configured) is
-        # ready - or has been marked ready as disabled. The first pass must
-        # run with the restored switch override in place (otherwise the fans
-        # can be commanded on while the override is active).
+        # The startup callback fires once every expected entity (the override
+        # timer, the numbers, and the temperature operation select when
+        # configured) is ready - or has been marked ready as disabled. The
+        # first pass must run with the restored override in place (otherwise
+        # the fans can be commanded on while the override is active).
         controller = get_controller(self.hass, self._config_entry)
         if controller is not None:
             controller.add_startup_callback(self._startup_setup)
@@ -357,8 +357,8 @@ class FanThermostatClimate(RestoreClimate):
 
         The climate reacts to changes of the configured values by re-arming
         timers and re-running a control pass. The manual override time is
-        excluded: the switch owns the auto-clear timer and reacts to its
-        change itself. The handlers are registered with the shared controller:
+        excluded: the override timer owns the auto-clear timer and reacts to
+        its change itself. The handlers are registered with the shared controller:
         the settings entities push genuine changes (and genuine removals) to
         them, so the climate does not need to track the entities themselves
         - and a registry rename of a settings entity cannot leave a stale
@@ -864,16 +864,16 @@ class FanThermostatClimate(RestoreClimate):
             # left to the user's control instead of stopping the thermostat.
             return
         _LOGGER.info("External change detected on %s - entering manual override mode", entity_id)
-        # Link the switch's state write (the visible override transition) to
+        # Link the override's state write (the visible override transition) to
         # the external event, the same convention automations use for their
         # own state row. The context is the event's own context: it is not
         # self-initiated (the marker context was rejected above), so it is
         # guaranteed to be a plain context and carries the user attribution
         # of the originating change.
         controller = get_controller(self.hass, self._config_entry)
-        switch_handle = controller.switch_handle() if controller is not None else None
-        if switch_handle is not None:
-            switch_handle.enter(context)
+        timer_handle = controller.timer_handle() if controller is not None else None
+        if timer_handle is not None:
+            timer_handle.enter(context)
 
     def _reported_fan_percentage(self, new_state: State | None) -> int | None:
         """Return the reported fan percentage from a state, or None if indeterminate.
@@ -926,15 +926,15 @@ class FanThermostatClimate(RestoreClimate):
             self._startup_ignore_timer = None
 
     @callback
-    def _on_switch_override_changed(self, active: bool, context: Context | None = None) -> None:
-        """React to the override switch's state change.
+    def _on_override_changed(self, active: bool, context: Context | None = None) -> None:
+        """React to the manual override state change.
 
-        The switch owns the override state; the climate only reacts to it.
+        The timer owns the override state; the climate only reacts to it.
         On enter the gate is evaluated fresh for every control pass, so there
         is nothing to record. On exit, automatic control resumes.
 
         ``context`` is the context of the event that cleared the override
-        (the switch's own context at the time it wrote its state, or None
+        (the timer's own context at the time it wrote its state, or None
         when that has been dropped - e.g. the auto-clear timer). The exit
         pass parents its fresh trigger context to it, so the Activity
         details trace links the fan changes to that event - the user's

@@ -116,13 +116,14 @@ async def test_switch_restore_re_arms_remaining_time(
     from pytest_homeassistant.common import async_fire_time_changed, mock_restore_cache_with_extra_data
 
     # Override was turned on 240s before shutdown; manual_override_time is 300s,
-    # so the persisted end time is 60s from now.
+    # so the persisted end time is 60s from now. The timer owns the override, so
+    # the restore cache is keyed on the timer entity, not the switch facade.
     end = dt_util.utcnow() + timedelta(seconds=60)
     mock_restore_cache_with_extra_data(
         hass,
         [
             (
-                State("switch.bedroom_fan_thermostat_manual_override", "on"),
+                State("timer_list.bedroom_fan_thermostat_manual_override", "on"),
                 {"override_end": end.isoformat()},
             )
         ],
@@ -131,6 +132,9 @@ async def test_switch_restore_re_arms_remaining_time(
     hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
+    timer_state = hass.states.get("timer_list.bedroom_fan_thermostat_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_ON
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_ON
@@ -139,6 +143,9 @@ async def test_switch_restore_re_arms_remaining_time(
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
     await hass.async_block_till_done()
 
+    timer_state = hass.states.get("timer_list.bedroom_fan_thermostat_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_OFF
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_OFF
@@ -161,7 +168,7 @@ async def test_switch_restore_expired_override_not_restored(
         hass,
         [
             (
-                State("switch.bedroom_fan_thermostat_manual_override", "on"),
+                State("timer_list.bedroom_fan_thermostat_manual_override", "on"),
                 {"override_end": end.isoformat()},
             )
         ],
@@ -170,6 +177,9 @@ async def test_switch_restore_expired_override_not_restored(
     hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
+    timer_state = hass.states.get("timer_list.bedroom_fan_thermostat_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_OFF
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_OFF
@@ -201,13 +211,16 @@ async def test_switch_restore_no_expiry_restores_indefinitely(
     mock_restore_cache(
         hass,
         [
-            State("switch.no_expiry_manual_override", "on"),
+            State("timer_list.no_expiry_manual_override", "on"),
         ],
     )
 
     hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry_no_expiry)
 
+    timer_state = hass.states.get("timer_list.no_expiry_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_ON
     switch_state = hass.states.get("switch.no_expiry_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_ON
@@ -244,7 +257,7 @@ async def test_switch_restore_uses_persisted_end_time(
         [
             (
                 State(
-                    "switch.bedroom_fan_thermostat_manual_override",
+                    "timer_list.bedroom_fan_thermostat_manual_override",
                     "on",
                     last_changed=dt_util.utcnow() - timedelta(seconds=240),
                 ),
@@ -256,6 +269,9 @@ async def test_switch_restore_uses_persisted_end_time(
     hass.states.async_set("sensor.bedroom_temp", "72.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
+    timer_state = hass.states.get("timer_list.bedroom_fan_thermostat_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_ON
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_ON
@@ -265,9 +281,9 @@ async def test_switch_restore_uses_persisted_end_time(
     from custom_components.fan_thermostat.const import DOMAIN
 
     controller = hass.data[DOMAIN][mock_config_entry.entry_id]
-    switch = controller.switch_handle()
-    assert switch is not None
-    extra = switch.extra_restore_state_data
+    timer = controller.timer_handle()
+    assert timer is not None
+    extra = timer.extra_restore_state_data
     assert extra is not None
     assert extra.as_dict()["override_end"] == end.isoformat()
 
@@ -330,7 +346,7 @@ async def test_switch_restore_persisted_end_time_survives_multiple_restarts(
 
         # The persisted end time still points at the original expiry.
         data = rs.async_get(hass)
-        stored = data.async_get_stored_state("switch.bedroom_fan_thermostat_manual_override")
+        stored = data.async_get_stored_state("timer_list.bedroom_fan_thermostat_manual_override")
         assert stored is not None
         assert stored.extra_data is not None
         assert stored.extra_data.as_dict()["override_end"] == "2026-06-01T12:05:00+00:00"

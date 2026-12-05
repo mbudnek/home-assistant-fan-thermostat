@@ -1576,12 +1576,13 @@ async def test_startup_pass_respects_restored_override(
 
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
-    # Override was on at shutdown (10s into a 300s override).
+    # Override was on at shutdown (10s into a 300s override): the timer owns
+    # the override and is the entity whose restore cache is read on restart.
     mock_restore_cache(
         hass,
         [
             State(
-                "switch.bedroom_fan_thermostat_manual_override",
+                "timer_list.bedroom_fan_thermostat_manual_override",
                 "on",
                 last_changed=dt_util.utcnow() - timedelta(seconds=10),
             )
@@ -1594,7 +1595,10 @@ async def test_startup_pass_respects_restored_override(
 
     assert recorded == []
 
-    # The restored override is active.
+    # The restored override is active, and the facade mirrors it.
+    timer_state = hass.states.get("timer_list.bedroom_fan_thermostat_manual_override")
+    assert timer_state is not None
+    assert timer_state.state == STATE_ON
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.state == STATE_ON
@@ -1619,14 +1623,14 @@ async def test_startup_pass_commands_fans_when_no_override_restored(
     assert ("set_percentage", "fan.bedroom_fan", 100) in recorded
 
 
-async def test_startup_pass_runs_when_switch_is_disabled(
+async def test_startup_pass_runs_when_override_timer_is_disabled(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
-    """Test that the first control pass runs even when the override switch is disabled.
+    """Test that the first control pass runs even when the override timer is disabled.
 
-    A disabled switch is never added, so async_added_to_hass never runs and
-    the switch never marks the controller ready. The climate's first control
+    A disabled timer is never added, so async_added_to_hass never runs and
+    the timer never marks the controller ready. The climate's first control
     pass must still run or the fans would never be commanded at startup.
     """
     recorded = []
@@ -1636,13 +1640,13 @@ async def test_startup_pass_runs_when_switch_is_disabled(
 
     hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
 
-    # Disable the override switch through the entity registry before the entry
-    # is set up, as a user would before a restart.
+    # Disable the manual override timer through the entity registry before the
+    # entry is set up, as a user would before a restart.
     registry = er.async_get(hass)
     registry.async_get_or_create(
-        "switch",
+        "timer_list",
         DOMAIN,
-        f"{mock_config_entry.unique_id}_override",
+        f"{mock_config_entry.unique_id}_override_timer",
         suggested_object_id="bedroom_fan_thermostat_manual_override",
         disabled_by=er.RegistryEntryDisabler.USER,
     )
@@ -1651,7 +1655,7 @@ async def test_startup_pass_runs_when_switch_is_disabled(
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
     await setup_integration(hass, mock_config_entry)
 
-    # The first control pass still ran with the disabled switch in place.
+    # The first control pass still ran with the disabled timer in place.
     assert ("set_percentage", "fan.bedroom_fan", 100) in recorded
 
 

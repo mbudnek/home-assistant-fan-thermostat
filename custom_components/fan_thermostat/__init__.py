@@ -13,7 +13,7 @@ _LOGGER = logging.getLogger(__name__)
 
 type FanThermostatConfigEntry = ConfigEntry[None]
 
-PLATFORMS = ["climate", "number", "select", "switch"]
+PLATFORMS = ["climate", "number", "select", "switch", "timer_list"]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -32,7 +32,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FanThermostatConfigEntry
     # are added.
     controller.mark_disabled_entities_ready(er.async_get(hass))
 
-    # Forward to climate, number, and switch platforms
+    # Forward to the climate, number, select, switch and timer_list platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
