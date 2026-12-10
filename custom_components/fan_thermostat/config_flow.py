@@ -56,7 +56,7 @@ class FanThermostatConfigFlow(ConfigFlow, domain=DOMAIN):
         if errors:
             return self.async_show_form(
                 step_id="user",
-                data_schema=self._get_schema(),
+                data_schema=self._get_schema(user_input),
                 errors=errors,
             )
 
@@ -123,13 +123,27 @@ class FanThermostatConfigFlow(ConfigFlow, domain=DOMAIN):
             reload_even_if_entry_is_unchanged=False,
         )
 
-    def _get_schema(self) -> probatio.Schema:
-        """Get the schema for the user step."""
-        return probatio.Schema(
+    def _get_schema(self, submitted: dict[str, Any] | None = None) -> probatio.Schema:
+        """Get the schema for the user step, pre-filled with submitted values.
+
+        The suggested values come from the user's submission while re-rendering
+        after a validation error, so entered values are not lost.
+        """
+        schema = probatio.Schema(
             {
                 probatio.Required("name"): str,
                 **self._device_schema().schema,
             }
+        )
+        if not submitted:
+            return schema
+        return self.add_suggested_values_to_schema(
+            schema,
+            {
+                key: value
+                for key, value in submitted.items()
+                if key in ("name", "temperature_sensors", "fan_controllers", "motion_sensors", "switches")
+            },
         )
 
     def _device_schema(self) -> probatio.Schema:

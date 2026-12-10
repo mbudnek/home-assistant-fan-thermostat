@@ -50,6 +50,15 @@ from .controller import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# State strings that count as "motion detected" for a configured motion sensor.
+# Binary-sensor integrations are not uniform about what they report for a
+# detecting state; this set covers the vocabulary seen in the wild (on/off is
+# the canonical binary-sensor pair, plus the alternatives some integrations
+# use). Any other state (off, inactive, unavailable, unknown, ...) counts as
+# no motion. Documented in the README so integrations with other vocabularies
+# are a known limitation rather than a surprise.
+_MOTION_ON_STATES: frozenset[str] = frozenset({"on", "active", "home"})
+
 
 class _ControlPassContext(Context):
     """Marker subclass of Context identifying control passes initiated by the thermostat.
@@ -229,6 +238,7 @@ class FanThermostatClimate(RestoreClimate):
         # the entity as unavailable rather than letting it look healthy.
         for entity_id in [
             *self._temperature_sensor_ids,
+            *self._motion_sensor_ids,
             *self._fan_controller_ids,
             *self._switch_ids,
         ]:
@@ -490,10 +500,7 @@ class FanThermostatClimate(RestoreClimate):
         context = self._new_trigger_context()
         window_active = self._motion_cancel is not None
         self._cancel_motion_timer()
-        if self._motion_present_now():
-            # Motion is active: cancel any pending stay-on window.
-            pass
-        elif window_active and self._motion_timeout > 0:
+        if window_active and not self._motion_present_now() and self._motion_timeout > 0:
             # Motion just stopped: keep the fans on for the new timeout.
             self._motion_cancel = async_call_later(
                 self.hass,
@@ -567,25 +574,28 @@ class FanThermostatClimate(RestoreClimate):
                 # then fall back to state.value itself for sensors that use raw values
                 temp = state.attributes.get("temperature")
                 if temp is None:
+                    temp = state.state
+                try:
+                    temp = float(temp)
+                except ValueError, TypeError:
+                    _LOGGER.warning(
+                        "Non-numeric temperature value %r from %s; ignoring sensor",
+                        temp,
+                        sensor_id,
+                    )
+                    continue
+                sensor_unit = state.attributes.get("unit_of_measurement")
+                if sensor_unit is not None and sensor_unit != self._attr_native_temperature_unit:
                     try:
-                        temp = float(state.state)
-                    except ValueError, TypeError:
-                        pass
-                if temp is not None:
-                    sensor_unit = state.attributes.get("unit_of_measurement")
-                    if sensor_unit is not None and sensor_unit != self._attr_native_temperature_unit:
-                        try:
-                            temp = TemperatureConverter.convert(
-                                float(temp), sensor_unit, self._attr_native_temperature_unit
-                            )
-                        except HomeAssistantError:
-                            _LOGGER.warning(
-                                "Unrecognized temperature unit %s from %s; assuming %s",
-                                sensor_unit,
-                                sensor_id,
-                                self._attr_native_temperature_unit,
-                            )
-                    temperatures.append(float(temp))
+                        temp = TemperatureConverter.convert(temp, sensor_unit, self._attr_native_temperature_unit)
+                    except HomeAssistantError:
+                        _LOGGER.warning(
+                            "Unrecognized temperature unit %s from %s; assuming %s",
+                            sensor_unit,
+                            sensor_id,
+                            self._attr_native_temperature_unit,
+                        )
+                temperatures.append(temp)
 
         if not temperatures:
             return None
@@ -601,7 +611,7 @@ class FanThermostatClimate(RestoreClimate):
         """Return True if any configured motion sensor currently reports motion."""
         for sensor_id in self._motion_sensor_ids:
             state = self.hass.states.get(sensor_id)
-            if state is not None and state.state in ("on", "active", "home"):
+            if state is not None and state.state in _MOTION_ON_STATES:
                 return True
         return False
 
@@ -613,7 +623,7 @@ class FanThermostatClimate(RestoreClimate):
             else:
                 state = self.hass.states.get(sensor_id)
                 old_str = state.state if state is not None else None
-            if old_str in ("on", "active", "home"):
+            if old_str in _MOTION_ON_STATES:
                 return True
         return False
 

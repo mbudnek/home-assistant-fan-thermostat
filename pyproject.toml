@@ -31,15 +31,12 @@ dev = [
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/mbudnek/fan-thermostat"
-"Bug Tracker" = "https://github.com/mbudnek/fan-thermostat/issues"
+"Homepage" = "https://github.com/mbudnek/home-assistant-fan-thermostat"
+"Bug Tracker" = "https://github.com/mbudnek/home-assistant-fan-thermostat/issues"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-filterwarnings = [
-    "ignore::DeprecationWarning",
-]
 pythonpath = [".", "custom_components"]
 ha_test_config_dir = "testing_config"
 addopts = "-p no:respx"

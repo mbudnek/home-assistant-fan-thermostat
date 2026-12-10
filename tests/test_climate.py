@@ -828,15 +828,16 @@ async def test_climate_entity_available(
     # Entity should be available because sensor.bedroom_temp exists and is not unavailable
     assert climate_state.attributes.get("availability") != "unavailable" or climate_state.state != "unavailable"
 
-    # Make all sensors unavailable
+    # Make all configured inputs unavailable
     hass.states.async_set("sensor.bedroom_temp", "unavailable", {"device_class": "temperature"})
     hass.states.async_set("fan.bedroom_fan", "unavailable", {"supported_features": 1})
+    hass.states.async_set("binary_sensor.bedroom_motion", "unavailable")
 
     await hass.async_block_till_done()
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
     assert climate_state is not None
-    # Entity should now be unavailable because all sensors are unavailable
+    # Entity should now be unavailable because all configured inputs are unavailable
     assert climate_state.state == "unavailable"
 
 
@@ -845,9 +846,10 @@ async def test_climate_entity_available_unknown_state(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test that the climate entity is unavailable when all inputs report unknown."""
-    # Report "unknown" states for the temperature sensor and the fan
+    # Report "unknown" states for every configured input
     hass.states.async_set("sensor.bedroom_temp", "unknown", {"device_class": "temperature"})
     hass.states.async_set("fan.bedroom_fan", "unknown", {"supported_features": 1})
+    hass.states.async_set("binary_sensor.bedroom_motion", "unknown")
 
     await setup_integration(hass, mock_config_entry)
 
@@ -861,12 +863,32 @@ async def test_climate_entity_available_never_reported(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test that the climate entity is unavailable when inputs were never reported."""
-    # No states seeded: every configured input is referenced but never reported
+    # No states seeded: every configured input is referenced but never reported.
+    # The autouse fixture seeds the motion sensor as "active"; remove it so the
+    # "never reported" premise holds for every configured input.
+    hass.states.async_remove("binary_sensor.bedroom_motion")
     await setup_integration(hass, mock_config_entry)
 
     climate_state = hass.states.get("climate.bedroom_fan_thermostat")
     assert climate_state is not None
     assert climate_state.state == "unavailable"
+
+
+async def test_climate_entity_available_motion_input_counts(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Test that a motion sensor alone counts as a usable input for availability."""
+    # Temperature and fan inputs are dead, but the motion sensor is healthy
+    # (the autouse fixture seeds it as "active"): the entity is available.
+    hass.states.async_set("sensor.bedroom_temp", "unavailable", {"device_class": "temperature"})
+    hass.states.async_set("fan.bedroom_fan", "unavailable", {"supported_features": 1})
+
+    await setup_integration(hass, mock_config_entry)
+
+    climate_state = hass.states.get("climate.bedroom_fan_thermostat")
+    assert climate_state is not None
+    assert climate_state.state != "unavailable"
 
 
 async def test_climate_hvac_action(
@@ -2026,3 +2048,26 @@ async def test_unknown_sensor_unit_assumed_native(
     # The value is not converted (and logs a warning) - assumed native Fahrenheit
     assert entity.native_current_temperature == pytest.approx(23.3)
     assert "Unrecognized temperature unit" in caplog.text
+
+
+async def test_non_numeric_temperature_sensor_skipped(
+    hass: HomeAssistant,
+    mock_config_entry_multiple_sensors: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sensor reporting a non-numeric value is skipped with a warning."""
+    import logging
+
+    from custom_components.fan_thermostat.const import DOMAIN
+
+    with caplog.at_level(logging.WARNING, logger="custom_components.fan_thermostat.climate"):
+        hass.states.async_set("sensor.living_room_temp_1", "not-a-number", {"device_class": "temperature"})
+        hass.states.async_set("sensor.living_room_temp_2", "72.0", {"device_class": "temperature"})
+        await setup_integration(hass, mock_config_entry_multiple_sensors)
+
+    controller = hass.data[DOMAIN][mock_config_entry_multiple_sensors.entry_id]
+    entity = controller.climate
+    assert entity is not None
+    # The offending sensor is ignored; the healthy one still drives the aggregate
+    assert entity.native_current_temperature == pytest.approx(72.0)
+    assert "Non-numeric temperature value" in caplog.text

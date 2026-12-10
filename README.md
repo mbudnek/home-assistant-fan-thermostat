@@ -20,7 +20,7 @@ A Home Assistant custom component that controls ceiling fans based on temperatur
 2. Go to "Integrations"
 3. Click the three dots in the top right corner
 4. Select "Custom repositories"
-5. Add this repository URL: `https://github.com/mbudnek/fan-thermostat`
+5. Add this repository URL: `https://github.com/mbudnek/home-assistant-fan-thermostat`
 6. Select "Integration" as the category
 7. Click "Add"
 8. Find "Fan Thermostat" in the list and install it
@@ -49,7 +49,7 @@ You'll need to configure:
 - **Name**: A name for this thermostat instance (used as the device identifier)
 - **Temperature Sensors**: One or more temperature sensors (e.g., `sensor.bedroom_temp`). With more than one, use the **Temperature Operation** select entity to choose how they are combined: Minimum, Maximum (default), or Average
 - **Fan Controllers** (optional): One or more fan entities to control (e.g., `fan.living_room_fan`). At least one of Fan Controllers or Switches is required
-- **Motion Sensors** (optional): Motion sensors to gate fan operation
+- **Motion Sensors** (optional): Motion sensors to gate fan operation. A sensor counts as detecting motion when its state is `on`, `active`, or `home`; any other state (including `off`, `inactive`, `unavailable`, `unknown`) counts as no motion
 - **Switches** (optional): On/off switches to control alongside fans
 
 ### Reconfiguring Devices
@@ -104,7 +104,7 @@ Each Fan Thermostat instance creates a single device with:
 The thermostat automatically controls fan speed based on:
 
 1. **Temperature**: When temperature exceeds the cooling setpoint, fans turn on at appropriate speed
-2. **Motion**: If motion sensors are configured, fans only run when motion is detected (`on` or `active`)
+2. **Motion**: If motion sensors are configured, fans only run when motion is detected (state `on`, `active`, or `home`)
 3. **Retrigger**: After fans turn off (motion or temperature triggered), fans can automatically turn back on once the retrigger time has elapsed if temperature and motion warrant it
 
 ### Manual Override
@@ -123,4 +123,4 @@ If you are migrating from the original Hubitat Fan Thermostat app:
 
 - **Fans not responding**: Ensure fan entities support `set_percentage` service
 - **Temperature not updating**: Check that temperature sensors are available and reporting correctly
-- **Motion not detected**: Verify motion sensors are reporting `on` (or `active`) states
+- **Motion not detected**: Verify motion sensors are reporting a detecting state (`on`, `active`, or `home`); any other state counts as no motion

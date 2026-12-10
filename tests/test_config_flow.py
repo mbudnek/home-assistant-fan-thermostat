@@ -309,6 +309,46 @@ async def test_empty_name_error(
     assert entries[0].unique_id == "Fixed Name"
 
 
+async def test_user_step_preserves_submitted_values_on_error(
+    hass: HomeAssistant,
+) -> None:
+    """Test that submitted values are preserved when a validation error re-renders the form."""
+    result: ConfigFlowResult = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_USER},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert _suggested_values(result) == {
+        "name": None,
+        "temperature_sensors": None,
+        "fan_controllers": None,
+        "motion_sensors": None,
+        "switches": None,
+    }
+
+    result2 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "name": "Bedroom Fan",
+            "temperature_sensors": [],
+            "fan_controllers": ["fan.test_fan"],
+            "motion_sensors": ["binary_sensor.test_motion"],
+            "switches": [],
+        },
+    )
+
+    assert result2["type"] is FlowResultType.FORM
+    assert result2["errors"] is not None
+    assert result2["errors"]["base"] == "no_temp_sensors"
+    assert _suggested_values(result2) == {
+        "name": "Bedroom Fan",
+        "temperature_sensors": [],
+        "fan_controllers": ["fan.test_fan"],
+        "motion_sensors": ["binary_sensor.test_motion"],
+        "switches": [],
+    }
+
+
 async def test_name_is_stripped(
     hass: HomeAssistant,
 ) -> None:
@@ -365,7 +405,7 @@ async def _start_reconfigure_flow(hass: HomeAssistant, entry: MockConfigEntry) -
 
 
 def _suggested_values(result: ConfigFlowResult) -> dict:
-    """Return the suggested values of the device fields of a reconfigure form."""
+    """Return the suggested values of the form fields."""
     schema = result["data_schema"]
     assert schema is not None
     return {str(key): (key.description or {}).get("suggested_value") for key in schema.schema}

@@ -1,9 +1,17 @@
 """Constants for the Fan Thermostat integration."""
 
+import json
+from pathlib import Path
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.device_registry import DeviceInfo
 
 DOMAIN = "fan_thermostat"
+
+# The manifest is the single source of truth for the version: HACS reads it to
+# decide when an update is available, so the device registry must report the
+# same version instead of a second hardcoded copy.
+SW_VERSION: str = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
 
 # Default configuration values
 DEFAULT_RETRIGGER_TIME = 0
@@ -29,5 +37,5 @@ def get_device_info(config_entry: ConfigEntry, name: str) -> DeviceInfo:
         name=name,
         manufacturer="Fan Thermostat",
         model="Fan Thermostat",
-        sw_version="1.0",
+        sw_version=SW_VERSION,
     )
