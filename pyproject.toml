@@ -26,7 +26,7 @@ dev = [
     "pytest-homeassistant>=2026.12.0",
     "pytest-timeout>=2.4.0",
     "ruff==0.17.7",
-    "ty==0.0.115",
+    "ty==1.4.0",
     "pre-commit==4.7.0",
 ]
 
