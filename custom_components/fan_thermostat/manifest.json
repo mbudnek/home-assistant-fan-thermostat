@@ -1,6 +1,9 @@
 {
   "domain": "fan_thermostat",
   "name": "Fan Thermostat",
+  "after_dependencies": [
+    "intent"
+  ],
   "codeowners": [
     "@mbudnek"
   ],
