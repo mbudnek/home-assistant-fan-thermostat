@@ -4,6 +4,7 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
@@ -12,6 +13,8 @@ from .controller import FanThermostatController, expected_keys
 _LOGGER = logging.getLogger(__name__)
 
 type FanThermostatConfigEntry = ConfigEntry[None]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 PLATFORMS = ["climate", "number", "select", "switch", "timer_list"]
 
