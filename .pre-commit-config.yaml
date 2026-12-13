@@ -10,7 +10,7 @@ repos:
       - id: ruff-format
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v0.0.112
+    rev: v0.0.115
     hooks:
       - id: ty
         # --isolated: run in a temporary environment instead of mutating the
