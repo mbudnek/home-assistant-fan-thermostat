@@ -4,6 +4,9 @@
   "after_dependencies": [
     "intent"
   ],
+  "categories": [
+    "climate.fans_ventilation"
+  ],
   "codeowners": [
     "@mbudnek"
   ],
@@ -11,6 +14,7 @@
   "documentation": "https://github.com/mbudnek/home-assistant-fan-thermostat",
   "integration_type": "device",
   "iot_class": "local_push",
+  "issue_tracker": "https://github.com/mbudnek/home-assistant-fan-thermostat/issues",
   "requirements": [],
   "version": "1.0.0"
 }
