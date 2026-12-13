@@ -8,5 +8,19 @@
   },
   "lockFileMaintenance": {
     "enabled": true
-  }
+  },
+  "packageRules": [
+    {
+      "description": "Group ruff updates across the pre-commit and pep621 managers",
+      "matchManagers": ["pre-commit", "pep621"],
+      "matchPackageNames": ["/^(astral-sh\\/)?ruff(-pre-commit)?$/"],
+      "groupName": "ruff"
+    },
+    {
+      "description": "Group ty updates across the pre-commit and pep621 managers",
+      "matchManagers": ["pre-commit", "pep621"],
+      "matchPackageNames": ["/^(astral-sh\\/)?ty(-pre-commit)?$/"],
+      "groupName": "ty"
+    }
+  ]
 }
