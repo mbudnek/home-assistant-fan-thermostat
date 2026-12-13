@@ -59,7 +59,12 @@
         },
         "select": {
             "temperature_operation": {
-                "name": "Temperature Operation"
+                "name": "Temperature Operation",
+                "state": {
+                    "avg": "Average",
+                    "max": "Maximum",
+                    "min": "Minimum"
+                }
             }
         },
         "timer_list": {

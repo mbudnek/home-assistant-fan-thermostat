@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests no longer suppress all `DeprecationWarning`s, so new deprecations surface
   during testing.
 - Repository and documentation URLs point to the actual GitHub repository.
+- The temperature aggregation selector now displays the option labels
+  "Minimum", "Maximum", and "Average" instead of the raw `min`, `max`, and
+  `avg` values; the labels are defined in `strings.json` (entity state
+  translations) rather than being hard-coded.
 
 ### Fixed
 
