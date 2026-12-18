@@ -27,6 +27,7 @@ restored as paused with the frozen remaining time.
 """
 
 import dataclasses
+import logging
 import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -58,6 +59,8 @@ from .controller import (
     get_controller,
     number_setting,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _OverrideEndData(ExtraStoredData):
@@ -419,6 +422,7 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
 
     def _handle_timer_event(self, event: TimerListEvent) -> None:
         """React to a natural expiry by clearing the override."""
+        _LOGGER.debug("timer_list_event type=%s is_on=%s", event.event_type, self._is_on)
         if event.event_type == TimerListEventType.FINISHED and self._is_on:
             self.exit()
 
@@ -439,6 +443,7 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         """
         last_state = await self.async_get_last_state()
         if last_state is None or last_state.state != STATE_ON:
+            _LOGGER.debug("override_restore: nothing to restore")
             return
 
         stored = _stored_override_data(await self.async_get_last_extra_data())
@@ -449,18 +454,21 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
             # not running. A frozen remaining time at or below zero means the
             # override expired while the instance was down.
             if stored.paused_remaining <= timedelta(0):
+                _LOGGER.debug("override_restore: paused override expired while down; not restored")
                 return
             self._is_on = True
             timer = self._new_timer(now, stored.paused_remaining, name=stored.name)
             timer.status = TimerStatus.PAUSED
             timer.paused_remaining = stored.paused_remaining
             self._override_end = None
+            _LOGGER.debug("override_restore: restored paused override remaining=%s", stored.paused_remaining)
             self._notify_climate()
             self._notify_override_listeners(True, None)
             return
 
         if stored.end is None:
             # Auto-expiry disabled: restore the override without a timer.
+            _LOGGER.debug("override_restore: restored without expiry (no end time persisted)")
             self._is_on = True
             self._notify_climate()
             self._notify_override_listeners(True, None)
@@ -469,11 +477,13 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         remaining = (stored.end - now).total_seconds()
         if remaining <= 0:
             # The override expired while the instance was down: do not restore it.
+            _LOGGER.debug("override_restore: override expired while down; not restored")
             return
         self._is_on = True
         timer = self._new_timer(now, timedelta(seconds=remaining), name=stored.name)
         self._schedule(timer, stored.end)
         self._override_end = stored.end
+        _LOGGER.debug("override_restore: restored override ending at %s", stored.end)
         self._notify_climate()
         self._notify_override_listeners(True, None)
 
@@ -491,7 +501,13 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         keeping the same provenance (context id) as the originating change.
         """
         if self._is_on:
+            _LOGGER.debug("override_enter_ignored reason=already_on")
             return
+        _LOGGER.debug(
+            "override_enter duration=%s ctx=%s",
+            self._manual_override_time,
+            context.id if context is not None else None,
+        )
         self._start_override(self._manual_override_time, None, context)
 
     @callback
@@ -504,6 +520,7 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         on without a timer. Returns the created timer, or None when the override
         was started indefinitely.
         """
+        _LOGGER.debug("override_start duration=%s name=%s", duration, name)
         if context is not None:
             self.async_set_context(context)
         self._is_on = True
@@ -535,7 +552,9 @@ class FanThermostatManualOverrideTimer(InMemoryTimerListEntity, RestoreEntity):
         override produces a fresh context.
         """
         if not self._is_on:
+            _LOGGER.debug("override_exit_ignored reason=not_on")
             return
+        _LOGGER.debug("override_exit ctx=%s", context.id if context is not None else None)
         if context is not None:
             self.async_set_context(context)
         self._is_on = False
