@@ -23,6 +23,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import (
     EVENT_STATE_CHANGED,
+    Context,
     Event,
     EventStateChangedData,
     HomeAssistant,
@@ -578,15 +579,14 @@ async def test_manual_override_exit_links_fan_context_to_switch_context(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
-    """The resumed control pass parents its fan rows to the override-exit event.
+    """The resumed control pass carries the override-exit event's context.
 
-    The fan state-change events carry a marker pass context whose parent is the
-    context of the switch state write (the event that cleared the override), so
-    the Activity details trace links the fan changes to that event - the user's
-    action in the manual-toggle case.
+    The exit pass reuses the context of the switch state write (the event that
+    cleared the override) as its trigger context, so the fan state-change
+    events carry that same context id and the Activity details trace links the
+    fan changes to the override-exit event - the user's action in the
+    manual-toggle case.
     """
-    from custom_components.fan_thermostat.climate import _ControlPassContext
-
     fan_contexts = []
 
     def _listener(event: Event[EventStateChangedData]) -> None:
@@ -636,8 +636,7 @@ async def test_manual_override_exit_links_fan_context_to_switch_context(
     assert switch_state.context is not None
 
     assert fan_contexts
-    assert all(isinstance(ctx, _ControlPassContext) for ctx in fan_contexts)
-    assert all(ctx.parent_id == switch_state.context.id for ctx in fan_contexts)
+    assert all(ctx.id == switch_state.context.id for ctx in fan_contexts)
 
 
 async def test_manual_override_auto_clear_exit_produces_fresh_context(
@@ -655,8 +654,6 @@ async def test_manual_override_auto_clear_exit_produces_fresh_context(
     from unittest.mock import patch
 
     import homeassistant.helpers.entity as entity_module
-
-    from custom_components.fan_thermostat.climate import _ControlPassContext
 
     fan_contexts = []
 
@@ -711,7 +708,6 @@ async def test_manual_override_auto_clear_exit_produces_fresh_context(
     assert switch_state.context.id != enter_context_id
 
     assert fan_contexts
-    assert all(isinstance(ctx, _ControlPassContext) for ctx in fan_contexts)
     assert all(ctx.parent_id is None for ctx in fan_contexts)
 
 
@@ -1094,13 +1090,11 @@ async def test_wall_switch_off_riding_self_context_enters_override(
     Regression test for the reproduced incident: HA attaches the context of an
     entity's most recent service call to every state write that entity performs
     for five seconds (CONTEXT_RECENT_TIME_SECONDS), so the wall switch turning
-    the fan off rides the thermostat's marker context. The marker type alone
-    must not be treated as proof of causality: the reported state (off) disagrees
+    the fan off can ride the thermostat's context. The context alone must not
+    be treated as proof of causality: the reported state (off) disagrees
     with the desired state (a positive speed), so the change is external and
     must enter manual override.
     """
-    from custom_components.fan_thermostat.climate import _ControlPassContext
-
     captured_contexts: list[object] = []
 
     async def _handle_set_percentage(call: ServiceCall) -> None:
@@ -1127,12 +1121,12 @@ async def test_wall_switch_off_riding_self_context_enters_override(
     assert switch_state.state == STATE_OFF
 
     assert captured_contexts
-    marker_ctx = captured_contexts[0]
-    assert isinstance(marker_ctx, _ControlPassContext)
+    pass_ctx = captured_contexts[0]
+    assert isinstance(pass_ctx, Context)
 
-    # The wall switch turns the fan off; the state write rides the marker context
+    # The wall switch turns the fan off; the state write rides the pass context
     await _advance_past_startup_window(hass)
-    hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0}, context=marker_ctx)
+    hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0}, context=pass_ctx)
     await hass.async_block_till_done()
 
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
@@ -1366,15 +1360,16 @@ async def test_self_initiated_out_of_order_calls_do_not_enter_override(
     assert switch_state.state == STATE_OFF
 
 
-async def test_control_pass_shares_one_context_parented_to_triggering_event(
+async def test_control_pass_shares_one_context_with_triggering_event(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
-    """One pass context is shared by the service calls and the state write.
+    """One context id traces the whole pass, the triggering event included.
 
-    The pass context is parented to the triggering event's context, so the
-    Activity details trace can link the sensor event to the fan changes and
-    to the thermostat itself (the automation/script convention).
+    The triggering event's context is reused as the pass context, so the
+    Activity details trace links the sensor event directly to the fan changes
+    and to the thermostat's own state write - one id for the whole logical
+    operation.
     """
     call_context_ids = []
     sensor_context_ids = []
@@ -1411,27 +1406,28 @@ async def test_control_pass_shares_one_context_parented_to_triggering_event(
     assert climate_state.context is not None
     # The thermostat's own state row carries the same pass context
     assert climate_state.context.id == pass_context_id
-    # ...and the pass context is parented to the triggering event's context,
-    # so the trace links the sensor to the fan/thermostat changes
-    assert climate_state.context.parent_id == sensor_context_ids[0]
+    # ...and the pass context is the triggering event's context itself,
+    # so the trace links the sensor directly to the fan/thermostat changes
+    assert climate_state.context.id == sensor_context_ids[0]
 
 
-async def test_self_initiated_events_carry_pass_marker_context(
+async def test_self_initiated_echo_events_carry_the_trigger_context(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
-    """State-change events from our own service calls carry the marker context.
+    """State-change events from our own service calls carry the pass context.
 
-    The marker subclass is how the thermostat distinguishes self-initiated
-    changes from external ones. Replacing it with a plain Context in
-    _new_trigger_context makes events fail the isinstance check and enter
-    manual override instead.
+    The pass reuses the triggering event's context, so the fan's state writes
+    carry that same context id: the trace links the originator to the fan
+    changes as one operation. Self-initiated echoes are suppressed by the
+    desired-state comparison, not by a context type - the override switch
+    stays off.
     """
-    from custom_components.fan_thermostat.climate import _ControlPassContext
-
-    event_contexts = []
+    call_context_ids: list[str] = []
+    event_context_ids: list[str] = []
 
     async def _handle_set_percentage(call: ServiceCall) -> None:
+        call_context_ids.append(call.context.id)
         hass.states.async_set(
             call.data["entity_id"],
             "on",
@@ -1445,15 +1441,22 @@ async def test_self_initiated_events_carry_pass_marker_context(
 
     def _listener(event: Event[EventStateChangedData]) -> None:
         if event.data.get("entity_id") == "fan.bedroom_fan":
-            event_contexts.append(event.context)
+            event_context_ids.append(event.context.id)
 
     hass.bus.async_listen(EVENT_STATE_CHANGED, _listener)
 
     hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
     await hass.async_block_till_done()
 
-    assert event_contexts
-    assert all(isinstance(ctx, _ControlPassContext) for ctx in event_contexts)
+    assert call_context_ids
+    pass_context_id = call_context_ids[0]
+    assert event_context_ids
+    assert all(cid == pass_context_id for cid in event_context_ids)
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    # The echo of our own command never enters manual override
+    assert switch_state.state == STATE_OFF
 
 
 async def test_external_change_links_override_switch_state_write_to_external_event(
@@ -1465,11 +1468,8 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
     The context attached to the switch's state write is the external event's
     own context (the same provenance the trace uses for the originating
     change, so the chain renders the external change as the cause of the
-    visible override transition). It must not be a marker context - the event
-    is not self-initiated.
+    visible override transition).
     """
-    from custom_components.fan_thermostat.climate import _ControlPassContext
-
     external_context_ids = []
 
     def _listener(event: Event[EventStateChangedData]) -> None:
@@ -1497,10 +1497,8 @@ async def test_external_change_links_override_switch_state_write_to_external_eve
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
     assert switch_state is not None
     assert switch_state.context is not None
-    # The switch's state row carries the external event's own context...
+    # The switch's state row carries the external event's own context
     assert switch_state.context.id == external_context_id
-    # ...and it is not a marker context (the event is not ours)
-    assert not isinstance(switch_state.context, _ControlPassContext)
 
 
 async def test_thermostat_state_written_before_fan_commands_fire(
