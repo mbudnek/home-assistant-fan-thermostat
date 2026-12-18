@@ -61,27 +61,6 @@ _LOGGER = logging.getLogger(__name__)
 _MOTION_ON_STATES: frozenset[str] = frozenset({"on", "active", "home"})
 
 
-class _ControlPassContext(Context):
-    """Marker subclass of Context identifying control passes initiated by the thermostat.
-
-    The same context object is passed to every service call the pass issues and set on
-    the thermostat entity itself, so the state-change event for each fan/switch change
-    carries this type (see ``homeassistant.helpers.service._with_context`` and
-    ``homeassistant.core.Event``).
-
-    The type alone does not prove causality: HA attaches the context of an
-    entity's most recent service call to every state write that entity performs
-    for five seconds afterwards (``homeassistant.helpers.entity``
-    ``CONTEXT_RECENT_TIME_SECONDS``), so an external change (e.g. a wall
-    switch flipping the fan) can carry this type too. The self-initiated check
-    in ``_handle_external_change`` is therefore a conjunction: this type AND
-    the reported state agreeing with the desired state
-    (``_matches_desired_state``).
-    """
-
-    __slots__ = ()
-
-
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -493,12 +472,12 @@ class FanThermostatClimate(RestoreClimate):
 
     def _startup_control_pass(self) -> None:
         """Run the first control pass; the pass writes the thermostat state."""
-        self._control_fans(self._new_trigger_context())
+        self._control_fans(self._trigger_context())
 
     def _handle_retrigger_time_changed(self) -> None:
         """Re-arm the retrigger window after the retrigger time changed."""
         _LOGGER.debug("setting_changed retrigger_time=%s", self._retrigger_time)
-        context = self._new_trigger_context()
+        context = self._trigger_context()
         if self._retrigger_cancel is not None:
             self._cancel_retrigger_timer()
             if self._retrigger_time > 0:
@@ -510,7 +489,7 @@ class FanThermostatClimate(RestoreClimate):
     def _handle_motion_timeout_changed(self) -> None:
         """Re-arm the motion stay-on window after the motion timeout changed."""
         _LOGGER.debug("setting_changed motion_timeout=%s", self._motion_timeout)
-        context = self._new_trigger_context()
+        context = self._trigger_context()
         window_active = self._motion_cancel is not None
         self._cancel_motion_timer()
         if window_active and not self._motion_present_now() and self._motion_timeout > 0:
@@ -525,7 +504,7 @@ class FanThermostatClimate(RestoreClimate):
     def _handle_temperature_operation_changed(self) -> None:
         """Re-run a control pass after the temperature operation changed."""
         _LOGGER.debug("setting_changed temperature_operation=%s", self._temperature_operation)
-        context = self._new_trigger_context()
+        context = self._trigger_context()
         self._control_fans(context)
 
     @callback
@@ -556,7 +535,7 @@ class FanThermostatClimate(RestoreClimate):
 
         if entity_id in self._temperature_sensor_ids:
             _LOGGER.debug("state_event_branch entity=%s kind=temperature", entity_id)
-            context = self._new_trigger_context(parent_id=event.context.id)
+            context = self._trigger_context(event.context)
             self._control_fans(context)
             return
 
@@ -577,7 +556,7 @@ class FanThermostatClimate(RestoreClimate):
             elif not was_active and is_active:
                 # Motion resumed after a stop: cancel the keep-on window.
                 self._cancel_motion_timer()
-            context = self._new_trigger_context(parent_id=event.context.id)
+            context = self._trigger_context(event.context)
             self._control_fans(context)
             return
 
@@ -674,14 +653,14 @@ class FanThermostatClimate(RestoreClimate):
         """Motion has been inactive for the configured timeout."""
         _LOGGER.debug("motion_timeout_elapsed: stay-on window expired")
         self._motion_cancel = None
-        self._control_fans(self._new_trigger_context())
+        self._control_fans(self._trigger_context())
 
     @callback
     def _handle_retrigger_elapsed(self, _time: datetime) -> None:
         """Retrigger window elapsed: fans may turn back on if motion and temperature warrant."""
         _LOGGER.debug("retrigger_window_elapsed")
         self._retrigger_cancel = None
-        self._control_fans(self._new_trigger_context())
+        self._control_fans(self._trigger_context())
 
     def _control_fans(self, context: Context) -> None:
         """Control the fans based on temperature, motion, and settings.
@@ -810,25 +789,20 @@ class FanThermostatClimate(RestoreClimate):
         percentage = (deviation / range_size) * 100
         return round(max(0, min(100, percentage)))
 
-    def _new_trigger_context(self, parent_id: str | None = None) -> Context:
-        """Create and register the trigger context for one control pass.
+    def _trigger_context(self, parent: Context | None = None) -> Context:
+        """Return the trigger context for one control pass.
 
-        Mirrors the automation/script convention: a fresh Context per pass
-        whose parent_id is the id of the context that triggered the pass
-        (the sensor event's context, or the call context from the UI/service).
-        The same context is passed to every service call the pass issues
-        and set on this entity, so the Activity details trace can link the
-        originator to the fan/switch changes (and the thermostat itself).
-        The thermostat writes its state at the top of the pass (see
-        ``_control_fans``), so the thermostat row is the first row of this
-        context and the fan/switch rows augment with it as state origin.
-
-        The marker subclass doubles as the self-initiation check in
-        ``_handle_external_change``: the state-change events for the calls in
-        this pass carry this same context, so ``isinstance`` on the event's
-        context proves the change came from us (see ``_ControlPassContext``).
+        When the pass was triggered by an event or service call, the
+        triggering context is reused directly: one context id then traces
+        the whole logical operation - the triggering event, every service
+        call the pass issues, and the thermostat's own state write (HA
+        attaches the context of an entity's most recent service call to
+        every state write that entity performs for five seconds, see
+        ``homeassistant.helpers.entity`` ``CONTEXT_RECENT_TIME_SECONDS``).
+        With no triggering context (startup, timer expiry) a fresh context
+        is created and set on this entity.
         """
-        context = _ControlPassContext(parent_id=parent_id)
+        context = parent if parent is not None else Context()
         self.async_set_context(context)
         return context
 
@@ -836,9 +810,9 @@ class FanThermostatClimate(RestoreClimate):
         """Fire-and-forget a service call under a control-pass trigger context.
 
         The state-change event fired by the called entity carries the same
-        context (the same provenance the Activity details trace is built
-        from), so the event can be matched to this pass by context id instead
-        of by comparing reported state.
+        context, so the Activity details trace links the event to this pass.
+        The override decision does not rely on this: it compares the reported
+        state against the desired state (``_matches_desired_state``).
 
         Failures are logged, never silently swallowed, and never propagated
         into the caller (fan control must not take down the thermostat).
@@ -894,9 +868,14 @@ class FanThermostatClimate(RestoreClimate):
         When an external source (wall switch, automation, etc.) toggles a fan/switch,
         this triggers manual override mode to prevent the thermostat from fighting
         with the user's intent. A notification is logged for visibility.
-        Changes initiated by the thermostat itself are ignored: the state-change
-        event for those calls carries the same control-pass context object we
-        issued, so the event is matched by context type.
+        Changes initiated by the thermostat itself are ignored: the reported
+        state of the change agrees with what the thermostat would have
+        commanded, so it is a consistent report, not a divergence from the
+        user's intent. The context alone cannot tell the two apart - HA
+        attaches the context of an entity's most recent service call to every
+        state write that entity performs for five seconds
+        (``CONTEXT_RECENT_TIME_SECONDS``), so an external change (e.g. a
+        wall switch flip) can carry our context too.
 
         Two further kinds of events are never manual override either:
         - boot reports: fan/switch integrations report their own state when they
@@ -916,17 +895,6 @@ class FanThermostatClimate(RestoreClimate):
             return
 
         context = event.context
-        if isinstance(context, _ControlPassContext) and self._matches_desired_state(entity_id, event):
-            # The change went through one of our service calls AND the reported
-            # state agrees with what we would have commanded: our own echo,
-            # never a manual override. The marker type alone is not proof of
-            # causality - HA attaches our context to every state write the fan
-            # makes for five seconds after our service call, so an external
-            # change (e.g. a wall switch flip) riding that context also
-            # carries this type; only the state-consistency check tells the
-            # two apart.
-            _LOGGER.debug("override_gate_drop entity=%s reason=self_initiated_context ctx=%s", entity_id, context.id)
-            return
 
         if self._startup_ignore_timer is not None:
             # Boot report from the fan/switch integration's own startup: it
@@ -951,11 +919,11 @@ class FanThermostatClimate(RestoreClimate):
         # Link the override's state write (the visible override transition) to
         # the external event, the same convention automations use for their
         # own state row. The context is the event's own context and carries
-        # the user attribution of the originating change. Note it can still be
-        # a marker context: HA attaches the context of the thermostat's last
-        # service call to every state write of the fan for five seconds, so a
-        # wall-switch flip can ride it. That does not affect attribution -
-        # the marker's parent_id still links back to the originating event.
+        # the user attribution of the originating change. It can be the
+        # context of one of the thermostat's own service calls as well (HA
+        # attaches an entity's service-call context to its state writes for
+        # five seconds, so a wall-switch flip can ride it); either way the
+        # context links the trace back to the originating change.
         controller = get_controller(self.hass, self._config_entry)
         timer_handle = controller.timer_handle() if controller is not None else None
         if timer_handle is not None:
@@ -1080,16 +1048,15 @@ class FanThermostatClimate(RestoreClimate):
         ``context`` is the context of the event that cleared the override
         (the timer's own context at the time it wrote its state, or None
         when that has been dropped - e.g. the auto-clear timer). The exit
-        pass parents its fresh trigger context to it, so the Activity
-        details trace links the fan changes to that event - the user's
-        action, or nothing at all when the timer fired.
+        pass reuses it as its trigger context, so the Activity details
+        trace links the fan changes to that event - the user's action, or
+        nothing at all when the timer fired.
         """
         _LOGGER.debug("override_changed active=%s ctx=%s", active, context.id if context is not None else None)
         if not self._ready:
             return
         if not active:
-            parent_id = context.id if context is not None else None
-            self._control_fans(self._new_trigger_context(parent_id=parent_id))
+            self._control_fans(self._trigger_context(context))
         else:
             # On enter no control pass runs: the thermostat does not react,
             # but the state still needs writing so the override transition
@@ -1152,9 +1119,8 @@ class FanThermostatClimate(RestoreClimate):
             self.async_write_ha_state()
             return
         # Service calls set the entity's context to the caller's context;
-        # use it as the parent so the trace links the caller to the fans.
-        parent_id = self._context.id if self._context is not None else None
-        context = self._new_trigger_context(parent_id=parent_id)
+        # reuse it as the pass context so the trace links the caller to the fans.
+        context = self._trigger_context(self._context)
         self._control_fans(context)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -1180,8 +1146,7 @@ class FanThermostatClimate(RestoreClimate):
         # and async_added_to_hass restores it on the next setup.
 
         # Temperature change affects fan speed, so recalculate. Service
-        # calls set the entity's context to the caller's context; use it as
-        # the parent so the trace links the caller to the fans.
-        parent_id = self._context.id if self._context is not None else None
-        context = self._new_trigger_context(parent_id=parent_id)
+        # calls set the entity's context to the caller's context; reuse it as
+        # the pass context so the trace links the caller to the fans.
+        context = self._trigger_context(self._context)
         self._control_fans(context)
