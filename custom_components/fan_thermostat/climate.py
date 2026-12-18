@@ -358,6 +358,7 @@ class FanThermostatClimate(RestoreClimate):
 
     def _startup_setup(self) -> None:
         """Run once the readiness gate is open: register settings handlers and do the first pass."""
+        _LOGGER.debug("startup_gate_open: registering settings handlers, running first control pass")
         self._ready = True
         self._register_settings_handlers()
         self._startup_control_pass()
@@ -399,6 +400,7 @@ class FanThermostatClimate(RestoreClimate):
             self.hass, {entity_id}, self._handle_external_entity_registry_change
         )
         self._external_tracks[entity_id] = (state_cancel, registry_cancel)
+        _LOGGER.debug("external_track_established entity=%s", entity_id)
 
     def _untrack_external_entity(self, entity_id: str) -> None:
         """Tear the state-change and registry-update tracks for an external entity down."""
@@ -486,6 +488,7 @@ class FanThermostatClimate(RestoreClimate):
 
     def _handle_retrigger_time_changed(self) -> None:
         """Re-arm the retrigger window after the retrigger time changed."""
+        _LOGGER.debug("setting_changed retrigger_time=%s", self._retrigger_time)
         context = self._new_trigger_context()
         if self._retrigger_cancel is not None:
             self._cancel_retrigger_timer()
@@ -497,6 +500,7 @@ class FanThermostatClimate(RestoreClimate):
 
     def _handle_motion_timeout_changed(self) -> None:
         """Re-arm the motion stay-on window after the motion timeout changed."""
+        _LOGGER.debug("setting_changed motion_timeout=%s", self._motion_timeout)
         context = self._new_trigger_context()
         window_active = self._motion_cancel is not None
         self._cancel_motion_timer()
@@ -511,17 +515,29 @@ class FanThermostatClimate(RestoreClimate):
 
     def _handle_temperature_operation_changed(self) -> None:
         """Re-run a control pass after the temperature operation changed."""
+        _LOGGER.debug("setting_changed temperature_operation=%s", self._temperature_operation)
         context = self._new_trigger_context()
         self._control_fans(context)
 
     @callback
     def _on_state_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle state change events from sensors."""
+        entity_id = event.data.get("entity_id")
+        old_state = event.data.get("old_state")
+        new_state = event.data.get("new_state")
+        _LOGGER.debug(
+            "state_event entity=%s old=%s new=%s ctx=%s user=%s parent=%s",
+            entity_id,
+            old_state.state if old_state is not None else None,
+            new_state.state if new_state is not None else None,
+            event.context.id,
+            event.context.user_id,
+            event.context.parent_id,
+        )
         if not self._ready:
             # Defer every sensor/fan/switch event until the readiness gate is
             # open: the first pass runs with the restored settings in place.
             return
-        entity_id = event.data.get("entity_id")
         # A removal event (state gone) is handled below like any other
         # state change - with the input gone, the reduced configuration is
         # treated as "unknown": the state is re-written (attributes derived
@@ -530,6 +546,7 @@ class FanThermostatClimate(RestoreClimate):
         # for its configured timeout, as for an unavailable motion sensor.
 
         if entity_id in self._temperature_sensor_ids:
+            _LOGGER.debug("state_event_branch entity=%s kind=temperature", entity_id)
             context = self._new_trigger_context(parent_id=event.context.id)
             self._control_fans(context)
             return
@@ -540,6 +557,7 @@ class FanThermostatClimate(RestoreClimate):
             # computed fresh for every control pass.
             was_active = self._motion_present_before_event(entity_id, event.data.get("old_state"))
             is_active = self._motion_present_now()
+            _LOGGER.debug("motion_event entity=%s was_active=%s is_active=%s", entity_id, was_active, is_active)
             if was_active and not is_active and self._motion_timeout > 0 and self._motion_cancel is None:
                 # Motion just stopped: keep the fans on for the timeout.
                 self._motion_cancel = async_call_later(
@@ -555,8 +573,11 @@ class FanThermostatClimate(RestoreClimate):
             return
 
         if entity_id in self._fan_controller_ids or entity_id in self._switch_ids:
+            _LOGGER.debug("state_event_branch entity=%s kind=fan_or_switch", entity_id)
             self._handle_external_change(entity_id, event)
             self.async_write_ha_state()
+        else:
+            _LOGGER.debug("state_event_branch entity=%s kind=untracked (not configured)", entity_id)
 
     def _compute_temperature(self) -> float | None:
         """Compute the aggregated temperature from the current sensor states.
@@ -642,12 +663,14 @@ class FanThermostatClimate(RestoreClimate):
     @callback
     def _handle_motion_timeout_elapsed(self, _time: datetime) -> None:
         """Motion has been inactive for the configured timeout."""
+        _LOGGER.debug("motion_timeout_elapsed: stay-on window expired")
         self._motion_cancel = None
         self._control_fans(self._new_trigger_context())
 
     @callback
     def _handle_retrigger_elapsed(self, _time: datetime) -> None:
         """Retrigger window elapsed: fans may turn back on if motion and temperature warrant."""
+        _LOGGER.debug("retrigger_window_elapsed")
         self._retrigger_cancel = None
         self._control_fans(self._new_trigger_context())
 
@@ -686,24 +709,38 @@ class FanThermostatClimate(RestoreClimate):
         # in the Activity details trace carry it as the state origin.
         self.async_write_ha_state()
 
+        _LOGGER.debug(
+            "control_pass enter ctx=%s hvac=%s override=%s retrigger_pending=%s motion_gate=%s temp=%s",
+            context.id,
+            self._hvac_mode,
+            self._manual_override_active(),
+            self._retrigger_cancel is not None,
+            self._motion_gate_open(),
+            self._compute_temperature(),
+        )
+
         # 1. HVAC mode off - the thermostat is off, not the fans. Do nothing:
         # the physical fans stay exactly as the user left them.
         if self._hvac_mode == HVACMode.OFF:
+            _LOGGER.debug("control_pass exit ctx=%s reason=hvac_off", context.id)
             return
 
         # 2. Manual override active
         if self._manual_override_active():
+            _LOGGER.debug("control_pass exit ctx=%s reason=override_active", context.id)
             return
 
         # 3. Retrigger window: fans must remain off even if motion is
         # re-detected or temperature warrants it. The window was started when
         # the fans went off, so it must not be restarted here.
         if self._retrigger_cancel is not None:
+            _LOGGER.debug("control_pass exit ctx=%s reason=retrigger_window_pending", context.id)
             self._set_all_fans_off(context)
             return
 
         # 4. Motion check (only relevant when motion sensors are configured)
         if self._motion_sensor_ids and not self._motion_gate_open():
+            _LOGGER.debug("control_pass exit ctx=%s reason=motion_gate_closed", context.id)
             self._set_all_fans_off(context)
             if self._fans_commanded_on:
                 self._arm_retrigger_timer()
@@ -712,10 +749,12 @@ class FanThermostatClimate(RestoreClimate):
 
         # 5. Temperature check - only when current temp is known
         if self._compute_temperature() is None:
+            _LOGGER.debug("control_pass exit ctx=%s reason=temperature_unknown", context.id)
             return
 
         # Calculate fan percentage based on target temperature range
         percentage = self._calculate_percentage()
+        _LOGGER.debug("control_pass command ctx=%s percentage=%s", context.id, percentage)
 
         if percentage > 0:
             self._set_all_fans_on(percentage, context)
@@ -735,6 +774,12 @@ class FanThermostatClimate(RestoreClimate):
         - Between: linear interpolation based on position in the range
         """
         current = self._compute_temperature()
+        _LOGGER.debug(
+            "pct_calc current=%s low=%s high=%s",
+            current,
+            self._target_temp_low,
+            self._target_temp_high,
+        )
 
         # If we don't have a temperature reading yet, return 0
         if current is None:
@@ -789,6 +834,15 @@ class FanThermostatClimate(RestoreClimate):
         Failures are logged, never silently swallowed, and never propagated
         into the caller (fan control must not take down the thermostat).
         """
+
+        _LOGGER.debug(
+            "service_call domain=%s service=%s entity=%s data=%s ctx=%s",
+            domain,
+            service,
+            data.get("entity_id"),
+            data,
+            context.id,
+        )
 
         async def _call() -> None:
             try:
@@ -845,35 +899,40 @@ class FanThermostatClimate(RestoreClimate):
           the thermostat would have set it to the same value anyway.
         """
         if entity_id not in self._fan_controller_ids and entity_id not in self._switch_ids:
+            _LOGGER.debug("override_gate_drop entity=%s reason=not_configured_fan_or_switch", entity_id)
             return
 
         if event.data.get("new_state") is None:
+            _LOGGER.debug("override_gate_drop entity=%s reason=new_state_none (removal)", entity_id)
             return
 
         context = event.context
         if isinstance(context, _ControlPassContext):
             # Our own call completed: the marker context is definitive proof of
             # causality - never a manual override.
+            _LOGGER.debug("override_gate_drop entity=%s reason=self_initiated_context ctx=%s", entity_id, context.id)
             return
 
         if self._startup_ignore_timer is not None:
             # Boot report from the fan/switch integration's own startup: it
             # was not requested by the thermostat, so it cannot be a user's
             # intent. Ignore it rather than entering manual override.
-            _LOGGER.debug("Ignoring %s state event during startup grace window", entity_id)
+            _LOGGER.debug("override_gate_drop entity=%s reason=startup_grace_window", entity_id)
             return
 
         if self._matches_desired_state(entity_id, event):
             # The reported state is consistent with what the thermostat would
             # have commanded: not an external change, just a report of the
             # state the user (or the thermostat) already asked for.
+            _LOGGER.debug("override_gate_drop entity=%s reason=matches_desired_state", entity_id)
             return
 
         if self._manual_override_time <= 0:
             # Automatic manual override is disabled (0s time): the change is
             # left to the user's control instead of stopping the thermostat.
+            _LOGGER.debug("override_gate_drop entity=%s reason=manual_override_time_zero", entity_id)
             return
-        _LOGGER.info("External change detected on %s - entering manual override mode", entity_id)
+        _LOGGER.info("External change detected on %s (ctx=%s) - entering manual override mode", entity_id, context.id)
         # Link the override's state write (the visible override transition) to
         # the external event, the same convention automations use for their
         # own state row. The context is the event's own context: it is not
@@ -913,20 +972,27 @@ class FanThermostatClimate(RestoreClimate):
         new_state = event.data.get("new_state")
         if entity_id in self._fan_controller_ids:
             reported = self._reported_fan_percentage(new_state)
+            desired = self._desired_percentage()
             if reported is None:
+                _LOGGER.debug("matches_desired entity=%s reported=None desired=%s -> False", entity_id, desired)
                 return False
-            return reported == self._desired_percentage()
+            _LOGGER.debug("matches_desired entity=%s reported=%s desired=%s", entity_id, reported, desired)
+            return reported == desired
         if entity_id in self._switch_ids:
-            if new_state is None:
-                return False
             desired_on = self._desired_percentage() > 0
+            if new_state is None:
+                _LOGGER.debug("matches_desired entity=%s new_state=None desired_on=%s -> False", entity_id, desired_on)
+                return False
             reported_on = new_state.state == STATE_ON
+            _LOGGER.debug("matches_desired entity=%s reported_on=%s desired_on=%s", entity_id, reported_on, desired_on)
             return reported_on == desired_on
+        _LOGGER.debug("matches_desired entity=%s not_a_fan_or_switch -> False", entity_id)
         return False
 
     @callback
     def _clear_startup_ignore_timer(self, _time: datetime) -> None:
         """Startup grace window elapsed: manual override detection is back on."""
+        _LOGGER.debug("startup_grace_window_elapsed: override detection active")
         self._startup_ignore_timer = None
 
     def _cancel_startup_ignore_timer(self) -> None:
@@ -950,6 +1016,7 @@ class FanThermostatClimate(RestoreClimate):
         details trace links the fan changes to that event - the user's
         action, or nothing at all when the timer fired.
         """
+        _LOGGER.debug("override_changed active=%s ctx=%s", active, context.id if context is not None else None)
         if not self._ready:
             return
         if not active:
@@ -980,9 +1047,12 @@ class FanThermostatClimate(RestoreClimate):
         last went off and must not be extended by repeated turn-off commands.
         """
         if self._retrigger_time <= 0:
+            _LOGGER.debug("retrigger_not_armed reason=time_zero")
             return
         if self._retrigger_cancel is not None:
+            _LOGGER.debug("retrigger_not_armed reason=window_already_pending")
             return
+        _LOGGER.debug("retrigger_armed time=%s", self._retrigger_time)
         self._retrigger_cancel = async_call_later(self.hass, self._retrigger_time, self._handle_retrigger_elapsed)
 
     async def async_will_remove_from_hass(self) -> None:

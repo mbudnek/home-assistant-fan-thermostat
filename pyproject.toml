@@ -11,7 +11,7 @@ prerelease = "disallow"
 
 [project]
 name = "fan-thermostat"
-version = "1.0.0"
+version = "1.0.1"
 description = "A Home Assistant custom component for controlling ceiling fans based on temperature and motion"
 readme = "README.md"
 license = {text = "GPL-3.0-only"}
