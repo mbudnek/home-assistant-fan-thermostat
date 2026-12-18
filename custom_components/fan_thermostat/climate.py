@@ -1,6 +1,7 @@
 """Climate platform for the Fan Thermostat integration."""
 
 import logging
+import math
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -66,8 +67,16 @@ class _ControlPassContext(Context):
     The same context object is passed to every service call the pass issues and set on
     the thermostat entity itself, so the state-change event for each fan/switch change
     carries this type (see ``homeassistant.helpers.service._with_context`` and
-    ``homeassistant.core.Event``). ``isinstance`` on the event's context therefore
-    proves the change was self-initiated, without tracking pending ids.
+    ``homeassistant.core.Event``).
+
+    The type alone does not prove causality: HA attaches the context of an
+    entity's most recent service call to every state write that entity performs
+    for five seconds afterwards (``homeassistant.helpers.entity``
+    ``CONTEXT_RECENT_TIME_SECONDS``), so an external change (e.g. a wall
+    switch flipping the fan) can carry this type too. The self-initiated check
+    in ``_handle_external_change`` is therefore a conjunction: this type AND
+    the reported state agreeing with the desired state
+    (``_matches_desired_state``).
     """
 
     __slots__ = ()
@@ -907,9 +916,15 @@ class FanThermostatClimate(RestoreClimate):
             return
 
         context = event.context
-        if isinstance(context, _ControlPassContext):
-            # Our own call completed: the marker context is definitive proof of
-            # causality - never a manual override.
+        if isinstance(context, _ControlPassContext) and self._matches_desired_state(entity_id, event):
+            # The change went through one of our service calls AND the reported
+            # state agrees with what we would have commanded: our own echo,
+            # never a manual override. The marker type alone is not proof of
+            # causality - HA attaches our context to every state write the fan
+            # makes for five seconds after our service call, so an external
+            # change (e.g. a wall switch flip) riding that context also
+            # carries this type; only the state-consistency check tells the
+            # two apart.
             _LOGGER.debug("override_gate_drop entity=%s reason=self_initiated_context ctx=%s", entity_id, context.id)
             return
 
@@ -935,10 +950,12 @@ class FanThermostatClimate(RestoreClimate):
         _LOGGER.info("External change detected on %s (ctx=%s) - entering manual override mode", entity_id, context.id)
         # Link the override's state write (the visible override transition) to
         # the external event, the same convention automations use for their
-        # own state row. The context is the event's own context: it is not
-        # self-initiated (the marker context was rejected above), so it is
-        # guaranteed to be a plain context and carries the user attribution
-        # of the originating change.
+        # own state row. The context is the event's own context and carries
+        # the user attribution of the originating change. Note it can still be
+        # a marker context: HA attaches the context of the thermostat's last
+        # service call to every state write of the fan for five seconds, so a
+        # wall-switch flip can ride it. That does not affect attribution -
+        # the marker's parent_id still links back to the originating event.
         controller = get_controller(self.hass, self._config_entry)
         timer_handle = controller.timer_handle() if controller is not None else None
         if timer_handle is not None:
@@ -962,12 +979,49 @@ class FanThermostatClimate(RestoreClimate):
         except TypeError, ValueError:
             return None
 
+    def _fan_percentage_step(self, new_state: State | None) -> float | None:
+        """Return the fan's percentage_step from its state attributes, or None.
+
+        None means the fan does not quantize speed (no SET_SPEED support), so
+        percentages are compared exactly. A non-positive or non-numeric value
+        is treated as absent rather than trusted.
+        """
+        if new_state is None:
+            return None
+        step = new_state.attributes.get("percentage_step")
+        if step is None:
+            return None
+        try:
+            step_f = float(step)
+        except TypeError, ValueError:
+            return None
+        return step_f if step_f > 0 else None
+
+    def _snap_to_step(self, value: int, step: float) -> float:
+        """Snap a percentage onto the fan's percentage_step grid.
+
+        A stepped fan maps any requested percentage in ((k-1)*step, k*step] to
+        the grid point k*step (a 3-speed fan with step 33.33... maps 1-33 to
+        33, 34-66 to 66, 67-100 to 100). Ceil-quantization reproduces that
+        band mapping; it is applied symmetrically to both the reported and the
+        desired value, so grid-consistent values compare equal whether the fan
+        reports the exact grid point (33.33...) or an integer approximation of
+        it (33).
+        """
+        if value <= 0:
+            return 0.0
+        return min(100.0, math.ceil(value / step) * step)
+
     def _matches_desired_state(self, entity_id: str, event: Event[EventStateChangedData]) -> bool:
         """Return True if the reported state is consistent with the desired state.
 
-        Fans are compared by exact percentage: the reported value must equal
-        what the thermostat would command. Switches carry no speed, so a
-        consistent report is simply one that agrees with the desired on/off.
+        Fans are compared by percentage band: a stepped fan quantizes speed to
+        its percentage_step grid (a 3-speed fan reports 0/33/66/100 for a step
+        of 33.33...), so the raw desired percentage never equals the reported
+        value. Both sides are snapped onto the fan's grid before comparison.
+        Fans without a percentage_step attribute fall back to exact comparison.
+        Switches carry no speed, so a consistent report is simply one that
+        agrees with the desired on/off.
         """
         new_state = event.data.get("new_state")
         if entity_id in self._fan_controller_ids:
@@ -976,6 +1030,20 @@ class FanThermostatClimate(RestoreClimate):
             if reported is None:
                 _LOGGER.debug("matches_desired entity=%s reported=None desired=%s -> False", entity_id, desired)
                 return False
+            step = self._fan_percentage_step(new_state)
+            if step is not None:
+                reported_band = self._snap_to_step(reported, step)
+                desired_band = self._snap_to_step(desired, step)
+                _LOGGER.debug(
+                    "matches_desired entity=%s reported=%s desired=%s step=%s reported_band=%s desired_band=%s",
+                    entity_id,
+                    reported,
+                    desired,
+                    step,
+                    reported_band,
+                    desired_band,
+                )
+                return reported_band == desired_band
             _LOGGER.debug("matches_desired entity=%s reported=%s desired=%s", entity_id, reported, desired)
             return reported == desired
         if entity_id in self._switch_ids:
