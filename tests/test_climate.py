@@ -1,5 +1,6 @@
 """Tests for the Fan Thermostat climate platform."""
 
+import math
 from datetime import timedelta
 
 import pytest
@@ -1077,6 +1078,146 @@ async def test_external_change_enters_manual_override(
     # External change to the fan drives the thermostat into manual override
     await _advance_past_startup_window(hass)
     hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0})
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_ON
+
+
+async def test_wall_switch_off_riding_self_context_enters_override(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A wall-switch-driven fan off event that carries the thermostat's context enters override.
+
+    Regression test for the reproduced incident: HA attaches the context of an
+    entity's most recent service call to every state write that entity performs
+    for five seconds (CONTEXT_RECENT_TIME_SECONDS), so the wall switch turning
+    the fan off rides the thermostat's marker context. The marker type alone
+    must not be treated as proof of causality: the reported state (off) disagrees
+    with the desired state (a positive speed), so the change is external and
+    must enter manual override.
+    """
+    from custom_components.fan_thermostat.climate import _ControlPassContext
+
+    captured_contexts: list[object] = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        captured_contexts.append(call.context)
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on",
+            {"percentage": call.data["percentage"]},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
+
+    # Temperature event: thermostat drives the fan itself (self-initiated echo)
+    hass.states.async_set("sensor.bedroom_temp", "85.0", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    # Self-initiated change must NOT trigger manual override
+    assert switch_state.state == STATE_OFF
+
+    assert captured_contexts
+    marker_ctx = captured_contexts[0]
+    assert isinstance(marker_ctx, _ControlPassContext)
+
+    # The wall switch turns the fan off; the state write rides the marker context
+    await _advance_past_startup_window(hass)
+    hass.states.async_set("fan.bedroom_fan", "off", {"percentage": 0}, context=marker_ctx)
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    # An external change riding our context must still trigger manual override
+    assert switch_state.state == STATE_ON
+
+
+async def test_stepped_fan_echo_of_own_command_is_suppressed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A stepped fan reporting its quantized speed does not trigger manual override.
+
+    The thermostat commands 25% but the 3-speed fan reports 33 for anything in
+    1-33. With the percentage_step attribute present, the comparison snaps both
+    sides onto the fan's grid, so the echo of the thermostat's own command is
+    recognized as self-initiated even though 33 != 25. The check runs outside
+    the startup window, so only the marker-type + band-match conjunction can
+    suppress it.
+    """
+    step = 100 / 3
+    calls: list[int] = []
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        pct = int(call.data["percentage"])
+        level = math.ceil(pct / step) if pct > 0 else 0
+        calls.append(pct)
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on" if level > 0 else "off",
+            {"percentage": int(level * step), "percentage_step": step},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
+    await _advance_past_startup_window(hass)
+
+    # Temp 73.5 in the 72-78 range -> desired 25% -> the stepped fan reports 33
+    hass.states.async_set("sensor.bedroom_temp", "73.5", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    assert 25 in calls
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    # The fan's quantized report (33) matches the desired band (25 -> low)
+    assert switch_state.state == STATE_OFF
+
+
+async def test_stepped_fan_external_speed_change_enters_override(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A stepped fan changed to a different speed band is an external change."""
+    step = 100 / 3
+
+    async def _handle_set_percentage(call: ServiceCall) -> None:
+        pct = int(call.data["percentage"])
+        level = math.ceil(pct / step) if pct > 0 else 0
+        hass.states.async_set(
+            call.data["entity_id"],
+            "on" if level > 0 else "off",
+            {"percentage": int(level * step), "percentage_step": step},
+            context=call.context,
+        )
+
+    hass.services.async_register("fan", "set_percentage", _handle_set_percentage)
+
+    await setup_integration(hass, mock_config_entry)
+    await set_number_value(hass, "number.bedroom_fan_thermostat_manual_override_time", 300)
+    await _advance_past_startup_window(hass)
+
+    # Temp 73.5 -> desired 25% (low band); the fan reports the matching 33
+    hass.states.async_set("sensor.bedroom_temp", "73.5", {"device_class": "temperature"})
+    await hass.async_block_till_done()
+
+    switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
+    assert switch_state is not None
+    assert switch_state.state == STATE_OFF
+
+    # The user changes the fan to the medium band: external, different band -> override
+    hass.states.async_set("fan.bedroom_fan", "on", {"percentage": 66, "percentage_step": step})
     await hass.async_block_till_done()
 
     switch_state = hass.states.get("switch.bedroom_fan_thermostat_manual_override")
